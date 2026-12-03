@@ -134,6 +134,12 @@ class StreamPCM:
         with self._lock:
             self._done = True
 
+    def cut(self) -> None:
+        """Stop now: drop whatever hasn't played yet."""
+        with self._lock:
+            self._buf.clear()
+            self._done = True
+
     def read(self, n: int) -> bytes:
         with self._lock:
             if len(self._buf) >= n:
@@ -147,8 +153,11 @@ class StreamPCM:
         return b"\x00" * n
 
 
-async def play_stream(vc, first: bytes, rest) -> None:
-    """Start playing `first` right away and append each PCM chunk from the async iterator `rest`."""
+async def play_stream(vc, first: bytes, rest, interrupted=None) -> bool:
+    """Start playing `first` right away and append each PCM chunk from the async iterator `rest`.
+
+    If `interrupted()` turns true while playing (the other person started talking over us),
+    playback stops at once. Returns True if it was cut short that way."""
     from discord.ext.native_voice import PCMMediaSource
 
     loop = asyncio.get_running_loop()
@@ -162,16 +171,31 @@ async def play_stream(vc, first: bytes, rest) -> None:
     if vc.is_playing():
         vc.stop()
     vc.play(PCMMediaSource(stream), after=after)
+    cut = False
+
+    async def watch():
+        nonlocal cut
+        while not done.done():
+            if interrupted():
+                cut = True
+                stream.cut()
+                return
+            await asyncio.sleep(0.05)
+
+    watcher = asyncio.create_task(watch()) if interrupted else None
     try:
         async for chunk in rest:
-            if done.done():
+            if done.done() or cut:
                 break
             stream.feed(chunk)
     finally:
         stream.finish()
     err = await done
+    if watcher:
+        watcher.cancel()
     if err:
         raise err
+    return cut
 
 
 @dataclass
@@ -354,6 +378,20 @@ class Listener:
                 self._close()
                 return True
             return False
+
+    def barging_in(self, min_voiced: float = 0.4) -> bool:
+        """The person is clearly talking right now: an open utterance with real speech, still going."""
+        with self._lock:
+            return (
+                self._cur is not None
+                and self._voiced_frames * FRAME_SECONDS >= min_voiced
+                and time.monotonic() - self._last_voiced < 0.3
+            )
+
+    def silence(self) -> float:
+        """Seconds since the last voiced frame of the open utterance (0 if none is open)."""
+        with self._lock:
+            return time.monotonic() - self._last_voiced if self._cur is not None else 0.0
 
     def is_speaking(self) -> bool:
         """True while an utterance with real speech is open. A breath, click or background blip

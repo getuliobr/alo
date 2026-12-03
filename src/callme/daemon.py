@@ -39,7 +39,9 @@ IDLE_EXIT = 2 * 3600  # daemon exits after this long with no requests and no cal
 CALL_IDLE_HANGUP = 10 * 60  # hang up if Claude sends no call command for this long
 HANGUP_DEBOUNCE = 2.0  # the user must be out of the call this long before we call it a hang-up
 DM_CHUNK = 1900
-TURN_COMPLETE = 0.55  # Smart Turn probability above which a pause ends the user's turn
+TURN_COMPLETE = 0.7  # Smart Turn probability above which a pause ends the user's turn
+TURN_MIN_SILENCE = 0.5  # even then, wait this long after the last word: people pause for breath
+FILLER_AFTER = 1.0  # play the "hmm" only if Claude hasn't started answering after this long
 MIN_CONFIDENCE = 0.45  # transcripts below this (0-1) are treated as noise
 TURN_FALLBACK = 1.2  # silence that ends a turn when Smart Turn thinks the user isn't done
 # Short sounds played the moment the user's turn ends, so the line isn't silent while Claude thinks.
@@ -81,6 +83,8 @@ class Call:
         self.spec: dict[tuple[int, int], asyncio.Task] = {}  # speculative transcriptions by utterance key
         self.reply_returned: float | None = None  # when the last reply went back to Claude
         self.first_audio: float | None = None  # when the latest line's first sentence was ready
+        self.speak_seq = 0  # bumped each time Claude starts a line
+        self.interrupted = False  # the last line was cut off because the other person talked
 
 
 class Daemon:
@@ -307,19 +311,21 @@ class Daemon:
     async def _check_turn(self, call: Call, key: tuple[int, int], pcm16: bytes):
         """At a short pause: end the turn now if Smart Turn says the user finished; otherwise start
         transcribing what we have, in case the pause turns out to be the end."""
+        if self.stt_inflight == 0 and key not in call.spec:
+            call.spec[key] = asyncio.create_task(self._stt(pcm16))  # ready if this pause ends the turn
         try:
             loop = asyncio.get_running_loop()
             p = await loop.run_in_executor(None, self.turn.complete_probability, pcm16_to_float(pcm16))
         except Exception:
             log.exception("smart turn failed")
             return
-        if call.ended:
+        if call.ended or p < TURN_COMPLETE:
             return
-        if p >= TURN_COMPLETE:
-            if call.listener.close_if(key):
-                self._drain(call)
-        elif self.stt_inflight == 0 and key not in call.spec:
-            call.spec[key] = asyncio.create_task(self._stt(pcm16))
+        wait = TURN_MIN_SILENCE - call.listener.silence()
+        if wait > 0:
+            await asyncio.sleep(wait)
+        if call.listener.close_if(key):  # only if no new speech arrived meanwhile
+            self._drain(call)
 
     async def _transcribe(self, call: Call, utt: Utterance, closed: float | None = None):
         closed = closed or time.monotonic()
@@ -662,6 +668,11 @@ class Daemon:
             out.append(await mlx_worker.run(self.speaker.sentence, piece, lang))
         return b"".join(out)
 
+    async def _filler_later(self, call: Call, seq: int) -> None:
+        await asyncio.sleep(FILLER_AFTER)
+        if call.speak_seq == seq and not call.listener.is_speaking():
+            self._play_filler(call)
+
     def _play_filler(self, call: Call) -> None:
         from discord.ext.native_voice import PCMMediaSource
 
@@ -680,6 +691,8 @@ class Daemon:
             return call.ended is None
         lang = self._use_lang(lang)
         call.last_activity = time.monotonic()
+        call.speak_seq += 1
+        call.interrupted = False
         first = await mlx_worker.run(self.speaker.sentence, pieces[0], lang)
         call.first_audio = time.monotonic()
 
@@ -690,7 +703,7 @@ class Daemon:
                 yield await mlx_worker.run(self.speaker.sentence, piece, lang)
 
         try:
-            await play_stream(call.vc, first, rest())
+            call.interrupted = await play_stream(call.vc, first, rest(), interrupted=call.listener.barging_in)
         except Exception:
             if call.ended:
                 return False
@@ -742,7 +755,7 @@ class Daemon:
             out = "\n".join(filter(None, [text, f"SILENCE (no reply in {wait:.0f}s; the user is still on the call)"]))
             return out, SILENCE, self._commit_heard(call, n)
         if self.cfg.get("filler", True):
-            self._play_filler(call)
+            asyncio.create_task(self._filler_later(call, call.speak_seq))
         now = time.monotonic()
         call.reply_returned = now
         last_end = max(h.ended for h in call.heard[call.consumed : n])
@@ -844,10 +857,12 @@ class Daemon:
             if not await spoke:
                 text_, n = self._format_heard(call, since)
                 return "\n".join(filter(None, [text_, f"HUNG_UP ({call.ended})"])), HUNG_UP, self._commit_heard(call, n)
+            note = "INTERRUPTED (they talked over you, so the rest of your line wasn't played)" if call.interrupted else ""
             if not listen:
                 text_, n = self._format_heard(call, since)
-                return text_ or "SAID", OK, self._commit_heard(call, n)
-            return await self._collect_reply(call, since, wait)
+                return "\n".join(filter(None, [note, text_])) or "SAID", OK, self._commit_heard(call, n)
+            out, code, commit = await self._collect_reply(call, since, wait)
+            return "\n".join(filter(None, [note, out])), code, commit
 
     async def cmd_listen(self, wait: float = 60):
         async with self.call_lock:

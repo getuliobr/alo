@@ -68,7 +68,8 @@ Speaking style. This is a phone call:
 - Spell names the way they're pronounced. The `pronounce` map in the config respells them automatically, so add to it when the user says a name sounded wrong.
 - Speak in the user's language. They speak **Brazilian Portuguese** on calls, and the config default is `lang: pt`. Pass `--lang en` to switch to English. After that, the voice follows the language of the user's last clear sentence.
 - One to three short sentences per turn. No markdown, code, paths or URLs: they get read aloud badly or skipped. Send those with `callme send` and say "te mandei no Discord".
-- A short "hmm" plays automatically when the user's turn ends. Don't add your own filler words at the start of replies.
+- A short "hmm" plays automatically if you haven't started answering 1 s after the user's turn ends. Don't add your own filler words at the start of replies.
+- If the user talks over you, your line stops right there, and the output starts with `INTERRUPTED`. The rest of your line wasn't heard, so react to what they said, and repeat only what still matters.
 - Other people near the user's phone can show up as `USER` lines. If a line doesn't fit the conversation, it's probably background, so don't act on it.
 - Transcripts come from speech recognition and can be wrong. Read back names, numbers and file names before acting on them. Confirm anything destructive or irreversible explicitly.
 
