@@ -23,7 +23,7 @@ from pathlib import Path
 
 from . import mlx_worker
 from .common import STATE_DIR, load_opus, require_config, voice_for
-from .stt import Transcriber
+from .stt import Transcriber, guess_lang
 from .tts import Speaker
 from .turn import SmartTurn, make_vad, pcm16_to_float
 from .voice import END_SILENCE, Listener, Utterance, play_pcm, play_stream, ring_and_wait, user_in_call, wait_encrypted
@@ -585,6 +585,23 @@ class Daemon:
             lines.append(f"CALLEE {user.name} ({_hhmm(m.created_at)}): {body}")
         return f"SENT to {user.name}\n" + "\n".join(lines), OK, None
 
+    async def cmd_voice(self, name: str | None = None, lang: str | None = None, save: bool = False):
+        """Show or switch the Reverb voice for a language (takes effect on the next line spoken)."""
+        lang = lang or self.lang or "pt"
+        if not name:
+            return f"voices: {self.speaker.voice_names()}", OK, None
+        try:
+            await mlx_worker.run(self.speaker.set_voice, lang, name)
+        except Exception as e:
+            return f"ERROR: {e}", ERROR, None
+        self.fillers = {}  # re-synthesized in the new voice on the next call
+        if save:
+            from .common import save_config
+
+            self.cfg.setdefault("reverb_voices", {})[lang[:2]] = name
+            save_config(self.cfg)
+        return f"VOICE {lang[:2]} = {name}" + (" (saved)" if save else ""), OK, None
+
     async def cmd_avatar(self, path: str):
         """Set the alt account's profile picture."""
         try:
@@ -661,11 +678,17 @@ class Daemon:
                         log.exception("filler synthesis failed")
                 self.fillers[lang] = clips
 
+    @staticmethod
+    def _piece_lang(piece: str, lang: str) -> str:
+        """A sentence clearly in the other language (pt/en) is spoken with that pronunciation."""
+        g = guess_lang(piece)
+        return g if g in ("pt", "en") and len(piece.split()) >= 3 else lang
+
     async def _render(self, text: str, lang: str | None) -> bytes:
         lang = self._use_lang(lang)
         out = []
         for piece in self.speaker.pieces(text):
-            out.append(await mlx_worker.run(self.speaker.sentence, piece, lang))
+            out.append(await mlx_worker.run(self.speaker.sentence, piece, self._piece_lang(piece, lang)))
         return b"".join(out)
 
     async def _filler_later(self, call: Call, seq: int) -> None:
@@ -693,14 +716,14 @@ class Daemon:
         call.last_activity = time.monotonic()
         call.speak_seq += 1
         call.interrupted = False
-        first = await mlx_worker.run(self.speaker.sentence, pieces[0], lang)
+        first = await mlx_worker.run(self.speaker.sentence, pieces[0], self._piece_lang(pieces[0], lang))
         call.first_audio = time.monotonic()
 
         async def rest():
             for piece in pieces[1:]:
                 if call.ended:
                     return
-                yield await mlx_worker.run(self.speaker.sentence, piece, lang)
+                yield await mlx_worker.run(self.speaker.sentence, piece, self._piece_lang(piece, lang))
 
         try:
             call.interrupted = await play_stream(call.vc, first, rest(), interrupted=call.listener.barging_in)

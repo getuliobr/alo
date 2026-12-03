@@ -68,6 +68,10 @@ def main(argv: list[str] | None = None) -> int:
     w.add_argument("--timeout", type=float, default=540)
 
     sub.add_parser("inbox", help="print unread DMs from the user without waiting")
+    vo = sub.add_parser("voice", help="show or switch the Reverb voice (preset name or .json path)")
+    vo.add_argument("name", nargs="?", help="e.g. pt_male_standard, custom_pt_1, or a path")
+    vo.add_argument("--lang", help="pt or en (default: the current language)")
+    vo.add_argument("--save", action="store_true", help="also make it the default in the config")
     av = sub.add_parser("avatar", help="set the alt account's profile picture")
     av.add_argument("path", help="PNG or JPEG file")
     rp = sub.add_parser("replies", help="a friend's messages sent after the alt's last message to them")
@@ -115,6 +119,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.to:
             req["to"] = args.to
         return client.request(req, timeout + 90)
+    if cmd == "voice":
+        return client.request({"cmd": "voice", "name": args.name, "lang": args.lang, "save": args.save}, 60)
     if cmd == "avatar":
         return client.request({"cmd": "avatar", "path": os.path.abspath(args.path)}, 60)
     if cmd == "replies":

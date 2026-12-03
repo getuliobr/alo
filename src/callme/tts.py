@@ -31,6 +31,7 @@ log = logging.getLogger("callme.tts")
 REVERB_REPO = "nativ-community/Reverb-TTS-bf16"
 REVERB_VOICES_REPO = "software-mansion/Reverb-TTS"
 DEFAULT_REVERB_VOICES = {"pt": "pt_male_standard", "en": "en_male_narrator_1"}
+LOCAL_VOICES = Path.home() / ".cache" / "call-me" / "voices"  # custom presets, e.g. custom_pt_1.json
 
 _URL = re.compile(r"https?://\S+")
 _MARKDOWN = re.compile(r"[`*_#>|~]+")
@@ -111,10 +112,33 @@ class Reverb:
 
         self.model = load(REVERB_REPO)
         for lang, name in self.voice_names.items():
-            path = hf_hub_download(REVERB_VOICES_REPO, f"voices/{name}.json", local_files_only=True)
-            v = json.loads(Path(path).read_text())
-            tokens = mx.array(v["codes"], dtype=mx.int32).reshape(8, v["frames"]).T
-            self.prompts[lang] = (tokens, v["transcript"])
+            self.prompts[lang] = self._prompt(name)
+
+    @staticmethod
+    def _voice_file(name: str) -> Path:
+        """A preset by path, by name in ~/.cache/call-me/voices, or by name in the upstream repo."""
+        p = Path(name).expanduser()
+        if p.suffix == ".json" and p.exists():
+            return p
+        local = LOCAL_VOICES / f"{name}.json"
+        if local.exists():
+            return local
+        from huggingface_hub import hf_hub_download
+
+        return Path(hf_hub_download(REVERB_VOICES_REPO, f"voices/{name}.json", local_files_only=True))
+
+    def _prompt(self, name: str):
+        import mlx.core as mx
+
+        v = json.loads(self._voice_file(name).read_text())
+        tokens = mx.array(v["codes"], dtype=mx.int32).reshape(8, v["frames"]).T
+        return tokens, v["transcript"]
+
+    def set_voice(self, lang: str, name: str) -> None:
+        """Switch a language's voice. Run on the MLX worker thread."""
+        self.load()
+        self.prompts[lang] = self._prompt(name)
+        self.voice_names[lang] = name
 
     def _verbalize(self, text: str, lang: str) -> str:
         try:
@@ -179,6 +203,14 @@ class Speaker:
             except Exception:
                 log.exception("Reverb failed to load; falling back to macOS say")
                 self._failed = True
+
+    def set_voice(self, lang: str, name: str) -> None:
+        if not self.reverb:
+            raise RuntimeError("voices can only be switched with the Reverb engine")
+        self.reverb.set_voice(_lang2(lang), name)
+
+    def voice_names(self) -> dict[str, str]:
+        return dict(self.reverb.voice_names) if self.reverb else {}
 
     def sentence(self, text: str, lang: str | None) -> bytes:
         """PCM for one sentence. Run on the MLX worker thread."""
