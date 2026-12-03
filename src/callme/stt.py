@@ -48,9 +48,13 @@ _EN_WORDS = set(
 )
 
 
+# Spanish-only words: nothing that is also Portuguese (está, nada, vamos, porque, mira...) or
+# English, and no los/las/la/lo, which the tokenizer also pulls out of Portuguese "vê-los".
 _ES_WORDS = set(
-    "gracias hola pero muy usted bueno qué cómo dónde está estás estoy hay los las el y yo tú eres "
-    "también ahora porque nada vamos mira oye señor".split()
+    "gracias hola pero muy usted ustedes bueno buena buenos buenas qué cómo dónde cuándo cuál quién "
+    "estoy soy voy eres hay el y tú también ahora entonces pues hoy ayer oye señor una es sí sé bien "
+    "eso esto con del hacer tengo tiene quiero puedo necesito llamar llamada mensaje muchas muchos ayuda "
+    "gusta creo hasta luego nosotros ellos aquí ahí".split()
 )
 
 
@@ -59,19 +63,22 @@ def _norm(text: str) -> str:
 
 
 def guess_lang(text: str) -> str | None:
-    """'pt', 'en', 'es' or None (can't tell), from common words and Portuguese-only letters."""
+    """'pt', 'en', 'es' or None (can't tell), from common words and language-only letters.
+
+    Spanish wins only on clear evidence: more Spanish-only signals than Portuguese and English
+    ones together. A call drops speech labelled with a language it doesn't expect, so short or
+    ambiguous Portuguese ("Vamos lá", "Está bom") must come out None, never 'es'.
+    """
     low = text.lower()
     words = re.findall(r"[\w']+", low)
-    scores = {
-        "pt": sum(w in _PT_WORDS for w in words) + 2 * len(re.findall(r"[ãõçâêô]", low)),
-        "en": sum(w in _EN_WORDS for w in words),
-        "es": sum(w in _ES_WORDS for w in words) + 2 * len(re.findall(r"[ñ¿¡]", low)),
-    }
-    best = max(scores, key=scores.get)
-    top = scores[best]
-    if top == 0 or list(scores.values()).count(top) > 1:
-        return None
-    return best
+    pt = sum(w in _PT_WORDS for w in words) + 2 * len(re.findall(r"[ãõçâêô]", low))
+    en = sum(w in _EN_WORDS for w in words)
+    es = sum(w in _ES_WORDS for w in words) + 2 * len(re.findall(r"[ñ¿¡]", low))
+    if es > pt + en:
+        return "es"
+    if pt == en or es >= max(pt, en):
+        return None  # nothing to go on, or a tie
+    return "pt" if pt > en else "en"
 
 
 def _cached(repo: str) -> bool:

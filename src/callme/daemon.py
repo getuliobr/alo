@@ -39,6 +39,7 @@ IDLE_EXIT = 2 * 3600  # daemon exits after this long with no requests and no cal
 CALL_IDLE_HANGUP = 10 * 60  # hang up if Claude sends no call command for this long
 HANGUP_DEBOUNCE = 2.0  # the user must be out of the call this long before we call it a hang-up
 DM_CHUNK = 1900
+DELIVERED_KEEP = 500  # ids of recently delivered DMs remembered (in the state file) to drop repeats
 TURN_COMPLETE = 0.7  # Smart Turn probability above which a pause ends the user's turn
 TURN_MIN_SILENCE = 0.5  # even then, wait this long after the last word: people pause for breath
 FILLER_AFTER = 1.0  # play the "hmm" only if Claude hasn't started answering after this long
@@ -110,13 +111,17 @@ class Daemon:
         self.last_message_at = 0.0
         self.lang: str | None = cfg.get("lang")
         self.active_requests = 0
-        self.msg_waiters = 0  # ask/wait calls in progress; the events stream leaves messages to them
+        self.event_streams = 0  # open `callme events` streams; not requests, so they don't block idle exit
+        self.msg_waiters = 0  # ask/wait calls in progress; the events stream leaves the user's messages to them
+        self.asking: dict[int, list] = {}  # friend id -> their DMs held for the `ask --to` waiting on them
+        self._ingesting: set[int] = set()  # ids of the user's DMs still downloading/transcribing
         self.last_request = time.monotonic()
         self.started_at = time.monotonic()
         self.server: asyncio.base_events.Server | None = None
         self.stopping = asyncio.Event()
         self._ready_once = False
         self._state = self._load_state()
+        self._delivered: set[int] = set(self._state.get("delivered") or [])
 
         c = self.client
         c.event(self.on_ready)
@@ -165,6 +170,10 @@ class Daemon:
                 await self._ingest(msg)
 
     async def on_message(self, msg):
+        held = self.asking.get(msg.author.id)
+        if held is not None and self._ask_reply(msg):
+            held.append(msg)  # the `ask --to` waiting on them returns it; queueing it too would deliver it twice
+            return
         if self.dm is not None and msg.channel.id == self.dm.id and msg.author.id == self.uid:
             await self._ingest(msg)
         elif msg.author.id in self._contacted() and getattr(msg.channel, "recipient", None) is not None:
@@ -200,6 +209,17 @@ class Daemon:
             self.last_typing = time.monotonic()
 
     async def _ingest(self, msg):
+        if msg.id in self._delivered:
+            return  # catch-up after a restart can fetch DMs that were already delivered
+        # Until it's in the inbox, it holds the catch-up cutoff back (see _mark_delivered), so a
+        # slow voice-message transcription isn't skipped if the daemon restarts meanwhile.
+        self._ingesting.add(msg.id)
+        try:
+            await self._ingest_user(msg)
+        finally:
+            self._ingesting.discard(msg.id)
+
+    async def _ingest_user(self, msg):
         import discord
 
         if msg.type == discord.MessageType.call:
@@ -224,7 +244,7 @@ class Daemon:
             if is_voice:
                 try:
                     text, lang = await self.stt.file(str(path))
-                    if lang:
+                    if lang in (self.cfg.get("langs") or ("pt", "en")):
                         self.lang = lang
                     parts.append(f"[voice message] {text or '(nothing intelligible)'}")
                 except Exception as e:
@@ -235,11 +255,15 @@ class Daemon:
 
     async def _add_inbox(self, msg_id: int, text: str, created: dt.datetime, who: str = "USER"):
         async with self.inbox_cond:
-            # Startup catch-up and the live gateway can both deliver the same message.
-            if msg_id <= (self._state.get("last_seen") or 0) or any(m["id"] == msg_id for m in self.inbox):
+            # Startup catch-up and the live gateway can both deliver the same message. Dedupe by
+            # id, not by id order: a voice message still being transcribed can arrive after later
+            # messages were already read, and must not be dropped.
+            if msg_id in self._delivered or any(m["id"] == msg_id for m in self.inbox):
                 return
             self.inbox.append({"id": msg_id, "text": text, "at": _hhmm(created), "who": who})
-            self.last_message_at = time.monotonic()
+            self.inbox.sort(key=lambda m: m["id"])
+            if who == "USER":
+                self.last_message_at = time.monotonic()  # ask/wait's grace period follows the user's messages only
             self.inbox_cond.notify_all()
 
     # -- background ticker ---------------------------------------------------------------------
@@ -273,7 +297,7 @@ class Daemon:
             if call.ended is None and self.active_requests == 0 and now - call.last_activity > CALL_IDLE_HANGUP:
                 await self._end_call(call, "idle")
                 try:
-                    await self.dm.send("(Claude hung up: the call was idle for 10 minutes.)")
+                    await call.dm.send("(Claude hung up: the call was idle for 10 minutes.)")
                 except Exception:
                     pass
         if (self.call is None or self.call.ended) and self.active_requests == 0 and now - self.last_request > IDLE_EXIT:
@@ -465,24 +489,44 @@ class Daemon:
             ids = {m["id"] for m in msgs}
             self.inbox = [m for m in self.inbox if m["id"] not in ids]
             if msgs:
-                self._state["last_seen"] = max(self._state.get("last_seen") or 0, max(ids))
-                self._save_state()
+                self._mark_delivered(ids)
 
         return commit
 
-    async def _wait_msgs(self, timeout: float, after_id: int = 0) -> list[dict]:
+    def _mark_delivered(self, ids: set[int]) -> None:
+        """Remember delivered messages so they're never queued again, and move the catch-up cutoff."""
+        self._delivered = set(sorted(self._delivered | ids)[-DELIVERED_KEEP:])
+        # After a restart, catch-up reads the user's DMs after last_seen. Move it up to the newest
+        # delivered message, but not past one that's still unread or still being transcribed, or a
+        # restart would skip it; delivered ones after the cutoff are in the set and get dropped.
+        cutoff = max(self._delivered)
+        pending = [m["id"] for m in self.inbox if m["who"] == "USER"] + list(self._ingesting)
+        if pending:
+            cutoff = min(cutoff, min(pending) - 1)
+        self._state["last_seen"] = max(self._state.get("last_seen") or 0, cutoff)
+        self._state["delivered"] = sorted(self._delivered)
+        self._save_state()
+
+    async def _wait_msgs(self, timeout: float, after_id: int = 0, with_callee: bool = False) -> list[dict]:
         self.msg_waiters += 1
         try:
-            return await self._wait_msgs_inner(timeout, after_id)
+            return await self._wait_msgs_inner(timeout, after_id, with_callee)
         finally:
             self.msg_waiters -= 1
             async with self.inbox_cond:
                 self.inbox_cond.notify_all()
 
-    async def _wait_msgs_inner(self, timeout: float, after_id: int = 0) -> list[dict]:
+    async def _wait_msgs_inner(self, timeout: float, after_id: int = 0, with_callee: bool = False) -> list[dict]:
+        """Wait for the user's DMs (newer than after_id) and return all the user's unread ones.
+
+        Only the user's own messages end the wait. CALLEE entries (friends' DMs) share the inbox:
+        with `with_callee` (used by `wait`) the ones already queued come back too, so they aren't
+        missed when nothing else reads the inbox, but only while no events stream is open. An open
+        stream delivers them itself, even during a wait, so each is delivered exactly once.
+        """
         deadline = time.monotonic() + timeout
         async with self.inbox_cond:
-            while not any(m["id"] > after_id for m in self.inbox):
+            while not any(m["who"] == "USER" and m["id"] > after_id for m in self.inbox):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return []
@@ -497,15 +541,24 @@ class Daemon:
             if now - self.last_message_at >= 3 and now - self.last_typing >= 8:
                 break
             await asyncio.sleep(0.5)
-        return list(self.inbox)
+        callee = with_callee and self.event_streams == 0
+        return [m for m in self.inbox if m["who"] == "USER" or callee]
 
     async def _stream_events(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         """`callme events`: push one line per DM / incoming call as it arrives, for Claude Code's Monitor.
 
-        Each message is marked read once written. While an ask/wait is in progress, messages are
-        left for it instead, so the same message is never delivered twice.
+        Each message is marked read once written. While an ask/wait is in progress, the user's
+        messages are left for it instead, so the same message is never delivered twice; CALLEE
+        entries still come here, since ask/wait don't take them.
+
+        Not counted in active_requests: an open stream must not keep a call from idling out or the
+        daemon from exiting (the stream then ends and the CLI prints EVENTS_STREAM_ENDED).
         """
-        self.active_requests += 1
+
+        def ready() -> list[dict]:
+            return [m for m in self.inbox if self.msg_waiters == 0 or m["who"] != "USER"]
+
+        self.event_streams += 1
         eof = asyncio.create_task(reader.read())  # completes when the CLI side disconnects
         try:
             writer.write(b"LISTENING for Discord messages from the user\n")
@@ -513,13 +566,10 @@ class Daemon:
             while not eof.done():
                 async with self.inbox_cond:
                     try:
-                        await asyncio.wait_for(
-                            self.inbox_cond.wait_for(lambda: bool(self.inbox) and self.msg_waiters == 0),
-                            timeout=1.0,
-                        )
+                        await asyncio.wait_for(self.inbox_cond.wait_for(lambda: bool(ready())), timeout=1.0)
                     except asyncio.TimeoutError:
                         continue
-                    msgs = list(self.inbox)
+                    msgs = ready()
                 lines = self._format_msgs(msgs).splitlines()
                 # One event per message: fold any newline inside a message onto one line.
                 out = "".join(line + "\n" for line in lines)
@@ -530,7 +580,7 @@ class Daemon:
             pass
         finally:
             eof.cancel()
-            self.active_requests -= 1
+            self.event_streams -= 1
             self.last_request = time.monotonic()
             try:
                 writer.close()
@@ -552,7 +602,7 @@ class Daemon:
         return self._format_msgs(msgs), OK, self._commit_msgs(msgs)
 
     async def cmd_wait(self, timeout: float = 540):
-        msgs = await self._wait_msgs(timeout)
+        msgs = await self._wait_msgs(timeout, with_callee=True)
         if not msgs:
             return f"NO_REPLY (waited {timeout:.0f}s)", SILENCE, None
         return self._format_msgs(msgs), OK, self._commit_msgs(msgs)
@@ -563,18 +613,29 @@ class Daemon:
             user, dm = await self._target(to)
         except LookupError as e:
             return f"ERROR: {e}", ERROR, None
+        if user.id in self.asking:
+            return f"ERROR: an `ask --to` is already waiting for {user.name}'s reply", ERROR, None
         sent = await self._send(text, files, dm)
 
         def theirs(m):
-            return m.channel.id == dm.id and m.author.id == user.id and (not sent or m.id > sent.id)
+            return m.channel.id == dm.id and m.author.id == user.id and (not sent or m.id > sent.id) and self._ask_reply(m)
 
-        got = []
+        # Until this returns, on_message holds their DMs here instead of queueing them into the
+        # inbox, so the reply isn't delivered twice (here and by inbox/events). wait_for only wakes
+        # us up: the reply is what was held, which also covers messages that land between wait_fors.
+        held = self.asking[user.id] = []
         try:
-            got.append(await self.client.wait_for("message", check=theirs, timeout=timeout))
+            await self.client.wait_for("message", check=theirs, timeout=timeout)
             while True:  # a reply often comes as a few quick messages
-                got.append(await self.client.wait_for("message", check=theirs, timeout=6))
+                await self.client.wait_for("message", check=theirs, timeout=6)
         except asyncio.TimeoutError:
             pass
+        finally:
+            self.asking.pop(user.id, None)
+        got = sorted((m for m in held if theirs(m)), key=lambda m: m.id)
+        for m in held:
+            if not theirs(m):
+                await self.on_message(m)  # sent before our message: not part of the reply, queue it as usual
         if not got:
             return f"SENT to {user.name}\nNO_REPLY (waited {timeout:.0f}s)", SILENCE, None
         lines = []
@@ -584,6 +645,13 @@ class Daemon:
                 body = (body + " " if body else "") + f"[{len(m.attachments)} attachment(s)]"
             lines.append(f"CALLEE {user.name} ({_hhmm(m.created_at)}): {body}")
         return f"SENT to {user.name}\n" + "\n".join(lines), OK, None
+
+    def _ask_reply(self, msg) -> bool:
+        """A DM (not a call notice) in someone's own DM channel: what `ask --to` returns as their reply."""
+        import discord
+
+        recipient = getattr(msg.channel, "recipient", None)
+        return recipient is not None and recipient.id == msg.author.id and msg.type != discord.MessageType.call
 
     async def cmd_voice(self, name: str | None = None, lang: str | None = None, save: bool = False):
         """Show or switch the Reverb voice for a language (takes effect on the next line spoken)."""
@@ -665,7 +733,11 @@ class Daemon:
         """Load Smart Turn, Reverb, Whisper and the filler clips (first call only takes a few seconds)."""
         if not self._turn_loaded:
             self._turn_loaded = True
-            self.turn = await asyncio.get_running_loop().run_in_executor(None, SmartTurn.load)
+            try:
+                self.turn = await asyncio.get_running_loop().run_in_executor(None, SmartTurn.load)
+            except asyncio.CancelledError:
+                self._turn_loaded = False  # a failed `call` cancelled it: load it next time
+                raise
         await mlx_worker.run(self.speaker.warm)
         await self.stt.warm()
         if self.cfg.get("filler", True) and not self.fillers:
@@ -829,24 +901,36 @@ class Daemon:
                 except Exception:
                     pass
             render = asyncio.create_task(self._prepare_opening(text, lang))
-            vc = await dm.connect(cls=VoiceClient, timeout=30)
-            result = await ring_and_wait(dm, user.id, ring)
-            if result.outcome != "answered":
-                try:
-                    if dm.call:
-                        await dm.call.stop_ringing()
-                except Exception:
-                    pass
-                await vc.disconnect(force=True)
-                hint = "" if result.saw_ringing else f" Discord never showed {user.name} as ringing."
-                return f"{result.outcome.upper()} after {result.waited:.0f}s.{hint}", NO_ANSWER, None
+            vc = call = None
+            try:
+                vc = await dm.connect(cls=VoiceClient, timeout=30)
+                result = await ring_and_wait(dm, user.id, ring)
+                if result.outcome != "answered":
+                    await self._stop_ringing(dm)
+                    await vc.disconnect(force=True)
+                    hint = "" if result.saw_ringing else f" Discord never showed {user.name} as ringing."
+                    return f"{result.outcome.upper()} after {result.waited:.0f}s.{hint}", NO_ANSWER, None
 
-            listener = Listener(user.id, vad=make_vad(), end_silence=END_SILENCE)
-            listener.attach(vc)
-            call = self.call = Call(dm, user.id, vc, listener)
-            if not await wait_encrypted(vc):
-                log.warning("DAVE not ready after 6s; speaking anyway")
-            pcm = await render
+                listener = Listener(user.id, vad=make_vad(), end_silence=END_SILENCE)
+                listener.attach(vc)
+                call = self.call = Call(dm, user.id, vc, listener)
+                if not await wait_encrypted(vc):
+                    log.warning("DAVE not ready after 6s; speaking anyway")
+                pcm = await render
+            except BaseException:
+                # Don't leave a half-set-up call behind: a live self.call would make every later
+                # `callme call` fail with "already in a call".
+                render.cancel()
+                if call is not None:
+                    await self._end_call(call, "failed to start")
+                else:
+                    await self._stop_ringing(dm)
+                    if vc is not None:
+                        try:
+                            await vc.disconnect(force=True)
+                        except Exception:
+                            log.exception("disconnect")
+                raise
             listener.end_silence = TURN_FALLBACK if self.turn else END_SILENCE
             await asyncio.sleep(0.2)
             since = time.monotonic()
@@ -855,6 +939,14 @@ class Daemon:
             out, code, commit = await self._collect_reply(call, since, wait)
             who = "" if user.id == self.uid else f" ({user.name})"
             return f"ANSWERED{who} after {result.waited:.0f}s\n{out}", code, commit
+
+    @staticmethod
+    async def _stop_ringing(dm) -> None:
+        try:
+            if dm.call:
+                await dm.call.stop_ringing()
+        except Exception:
+            pass
 
     async def _prepare_opening(self, text: str, lang: str | None) -> bytes:
         await self._ensure_models()
@@ -898,11 +990,26 @@ class Daemon:
         call = self._live_call()
         if not call:
             return "NOT_IN_CALL", OK, None
-        if text:
-            await self._speak_text(call, text, lang)
-        heard, n = self._format_heard(call, None)
-        await self._end_call(call, "hung up by Claude")
-        return "\n".join(filter(None, [heard, "HUNG_UP"])), OK, self._commit_heard(call, n)
+        # A say/listen holds call_lock while it waits for a reply, possibly for minutes: take the
+        # lock only if it's free. Otherwise go ahead anyway: the goodbye cuts off whatever is
+        # playing, and ending the call wakes that say/listen up with HUNG_UP.
+        have_lock = not self.call_lock.locked()
+        if have_lock:
+            await self.call_lock.acquire()
+        note = ""
+        try:
+            if text and call.ended is None:
+                try:
+                    await self._speak_text(call, text, lang)
+                except Exception as e:
+                    log.exception("goodbye failed")
+                    note = f"(the goodbye wasn't played: {e!r})"
+        finally:
+            heard, n = self._format_heard(call, None)
+            await self._end_call(call, "hung up by Claude")
+            if have_lock:
+                self.call_lock.release()
+        return "\n".join(filter(None, [heard, note, "HUNG_UP"])), OK, self._commit_heard(call, n)
 
     # -- misc ------------------------------------------------------------------------------------
 

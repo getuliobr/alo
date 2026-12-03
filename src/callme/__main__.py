@@ -20,6 +20,11 @@ def _text(value: str | None) -> str | None:
     return value
 
 
+def _files(paths: list[str]) -> list[str]:
+    # The daemon runs in another working directory: send it absolute paths.
+    return [os.path.abspath(p) for p in paths]
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="callme", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--debug", action="store_true", help="verbose library logging (setup/test-call)")
@@ -109,13 +114,13 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "events":
         return client.events()
     if cmd == "send":
-        req = {"cmd": "send", "text": _text(args.text), "files": args.file}
+        req = {"cmd": "send", "text": _text(args.text), "files": _files(args.file)}
         if args.to:
             req["to"] = args.to
         return client.request(req, 60)
     if cmd == "ask":
         timeout = min(args.timeout, MAX_WAIT)
-        req = {"cmd": "ask", "text": _text(args.text), "timeout": timeout, "files": args.file}
+        req = {"cmd": "ask", "text": _text(args.text), "timeout": timeout, "files": _files(args.file)}
         if args.to:
             req["to"] = args.to
         return client.request(req, timeout + 90)
