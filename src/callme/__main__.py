@@ -55,11 +55,13 @@ def main(argv: list[str] | None = None) -> int:
     se = sub.add_parser("send", help="send a DM to the user")
     se.add_argument("text", help="message ('-' reads stdin)")
     se.add_argument("--file", action="append", default=[], help="attach a file (repeatable)")
+    se.add_argument("--to", help="DM another friend of the alt instead of the user")
 
     a = sub.add_parser("ask", help="send a DM and wait for the user's reply")
     a.add_argument("text", help="message ('-' reads stdin)")
     a.add_argument("--timeout", type=float, default=540, help=f"seconds to wait (default 540, max {MAX_WAIT})")
     a.add_argument("--file", action="append", default=[])
+    a.add_argument("--to", help="ask another friend of the alt; their reply is labelled CALLEE")
 
     w = sub.add_parser("wait", help="wait for the user's next DM (returns unread ones right away)")
     w.add_argument("--timeout", type=float, default=540)
@@ -98,10 +100,15 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "events":
         return client.events()
     if cmd == "send":
-        return client.request({"cmd": "send", "text": _text(args.text), "files": args.file}, 60)
+        req = {"cmd": "send", "text": _text(args.text), "files": args.file}
+        if args.to:
+            req["to"] = args.to
+        return client.request(req, 60)
     if cmd == "ask":
         timeout = min(args.timeout, MAX_WAIT)
         req = {"cmd": "ask", "text": _text(args.text), "timeout": timeout, "files": args.file}
+        if args.to:
+            req["to"] = args.to
         return client.request(req, timeout + 90)
     if cmd == "wait":
         timeout = min(args.timeout, MAX_WAIT)

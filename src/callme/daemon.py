@@ -32,6 +32,7 @@ SOCK = STATE_DIR / "daemon.sock"
 LOCK = STATE_DIR / "daemon.lock"
 LOG = STATE_DIR / "daemon.log"
 STATE_FILE = STATE_DIR / "state.json"
+TIMINGS = STATE_DIR / "timings.jsonl"  # per-turn latency breakdown, to see where call delay comes from
 ATTACH_DIR = STATE_DIR / "attachments"
 
 IDLE_EXIT = 2 * 3600  # daemon exits after this long with no requests and no call
@@ -77,6 +78,8 @@ class Call:
         self.last_activity = time.monotonic()
         self.left_since: float | None = None
         self.spec: dict[tuple[int, int], asyncio.Task] = {}  # speculative transcriptions by utterance key
+        self.reply_returned: float | None = None  # when the last reply went back to Claude
+        self.first_audio: float | None = None  # when the latest line's first sentence was ready
 
 
 class Daemon:
@@ -249,7 +252,15 @@ class Daemon:
     def _drain(self, call: Call) -> None:
         for utt in call.listener.drain():
             call.pending += 1
-            asyncio.create_task(self._transcribe(call, utt))
+            asyncio.create_task(self._transcribe(call, utt, time.monotonic()))
+
+    def _timing(self, **kw) -> None:
+        kw = {k: round(v, 3) if isinstance(v, float) else v for k, v in kw.items()}
+        try:
+            with open(TIMINGS, "a") as f:
+                f.write(json.dumps({"at": _hhmm(), **kw}) + "\n")
+        except Exception:
+            pass
 
     async def _stt(self, pcm16: bytes) -> tuple[str, str | None, float]:
         self.stt_inflight += 1
@@ -283,9 +294,11 @@ class Daemon:
         elif self.stt_inflight == 0 and key not in call.spec:
             call.spec[key] = asyncio.create_task(self._stt(pcm16))
 
-    async def _transcribe(self, call: Call, utt: Utterance):
+    async def _transcribe(self, call: Call, utt: Utterance, closed: float | None = None):
+        closed = closed or time.monotonic()
         text, lang = "", None
         task = call.spec.pop(utt.key, None)
+        reused = task is not None
         for k in [k for k in call.spec if k[0] <= utt.key[0]]:
             call.spec.pop(k, None)  # stale guesses for earlier audio of this utterance
         score = -9.0
@@ -305,6 +318,14 @@ class Daemon:
             if score <= -0.5:
                 log.warning("dropped %s speech (probably background): %r", first[1], first[0])
                 text = ""
+        self._timing(
+            kind="utterance",
+            spoke=utt.ended - utt.started,
+            silence_before_close=closed - utt.ended,
+            close_to_text=time.monotonic() - closed,
+            speculative_reused=reused,
+            chars=len(text),
+        )
         async with call.changed:
             call.pending -= 1
             if text:
@@ -379,7 +400,7 @@ class Daemon:
 
     # -- DM commands -----------------------------------------------------------------------------
 
-    async def _send(self, text: str, files: list[str] | None = None):
+    async def _send(self, text: str, files: list[str] | None = None, dm=None):
         import discord
 
         chunks = [text[i : i + DM_CHUNK] for i in range(0, len(text), DM_CHUNK)] or [""]
@@ -389,7 +410,7 @@ class Daemon:
             dfiles = [discord.File(f) for f in (files or [])] if last else None
             if not chunk and not dfiles:
                 continue
-            sent = await self.dm.send(chunk or None, files=dfiles or None)
+            sent = await (dm or self.dm).send(chunk or None, files=dfiles or None)
         return sent
 
     def _format_msgs(self, msgs: list[dict], before_id: int | None = None) -> str:
@@ -477,9 +498,13 @@ class Daemon:
             except Exception:
                 pass
 
-    async def cmd_send(self, text: str, files: list[str] | None = None):
-        await self._send(text, files)
-        return "SENT", OK, None
+    async def cmd_send(self, text: str, files: list[str] | None = None, to: str | None = None):
+        try:
+            user, dm = await self._target(to)
+        except LookupError as e:
+            return f"ERROR: {e}", ERROR, None
+        await self._send(text, files, dm)
+        return "SENT" + (f" to {user.name}" if to else ""), OK, None
 
     async def cmd_inbox(self):
         msgs = list(self.inbox)
@@ -493,7 +518,37 @@ class Daemon:
             return f"NO_REPLY (waited {timeout:.0f}s)", SILENCE, None
         return self._format_msgs(msgs), OK, self._commit_msgs(msgs)
 
-    async def cmd_ask(self, text: str, timeout: float = 540, files: list[str] | None = None):
+    async def _ask_other(self, text: str, timeout: float, files: list[str] | None, to: str):
+        """DM another friend and wait for their reply. Only their messages after ours are read."""
+        try:
+            user, dm = await self._target(to)
+        except LookupError as e:
+            return f"ERROR: {e}", ERROR, None
+        sent = await self._send(text, files, dm)
+
+        def theirs(m):
+            return m.channel.id == dm.id and m.author.id == user.id and (not sent or m.id > sent.id)
+
+        got = []
+        try:
+            got.append(await self.client.wait_for("message", check=theirs, timeout=timeout))
+            while True:  # a reply often comes as a few quick messages
+                got.append(await self.client.wait_for("message", check=theirs, timeout=6))
+        except asyncio.TimeoutError:
+            pass
+        if not got:
+            return f"SENT to {user.name}\nNO_REPLY (waited {timeout:.0f}s)", SILENCE, None
+        lines = []
+        for m in got:
+            body = " ⏎ ".join((m.content or "").splitlines())
+            if m.attachments:
+                body = (body + " " if body else "") + f"[{len(m.attachments)} attachment(s)]"
+            lines.append(f"CALLEE {user.name} ({_hhmm(m.created_at)}): {body}")
+        return f"SENT to {user.name}\n" + "\n".join(lines), OK, None
+
+    async def cmd_ask(self, text: str, timeout: float = 540, files: list[str] | None = None, to: str | None = None):
+        if to:
+            return await self._ask_other(text, timeout, files, to)
         sent = await self._send(text, files)
         msgs = await self._wait_msgs(timeout, after_id=sent.id if sent else 0)
         if not msgs:
@@ -554,6 +609,7 @@ class Daemon:
         lang = self._use_lang(lang)
         call.last_activity = time.monotonic()
         first = await mlx_worker.run(self.speaker.sentence, pieces[0], lang)
+        call.first_audio = time.monotonic()
 
         async def rest():
             for piece in pieces[1:]:
@@ -615,6 +671,10 @@ class Daemon:
             return out, SILENCE, self._commit_heard(call, n)
         if self.cfg.get("filler", True):
             self._play_filler(call)
+        now = time.monotonic()
+        call.reply_returned = now
+        last_end = max(h.ended for h in call.heard[call.consumed : n])
+        self._timing(kind="reply_to_claude", speech_end_to_claude=now - last_end)
         return text, OK, self._commit_heard(call, n)
 
     async def _speak(self, call: Call, pcm: bytes) -> bool:
@@ -696,8 +756,19 @@ class Daemon:
             call = self._live_call()
             if not call:
                 return "NOT_IN_CALL (the call has ended; use `callme call` to ring again)", HUNG_UP, None
-            since = time.monotonic()
-            if not await self._speak_text(call, text, lang):
+            t_cmd = since = time.monotonic()
+            spoke = asyncio.create_task(self._speak_text(call, text, lang))
+            while not spoke.done() and (call.first_audio or 0) < t_cmd:
+                await asyncio.sleep(0.02)
+            if call.reply_returned:
+                self._timing(
+                    kind="claude_turn",
+                    claude_think=t_cmd - call.reply_returned,
+                    tts_first_sentence=(call.first_audio or time.monotonic()) - t_cmd,
+                    sentences=len(self.speaker.pieces(text)),
+                )
+                call.reply_returned = None
+            if not await spoke:
                 text_, n = self._format_heard(call, since)
                 return "\n".join(filter(None, [text_, f"HUNG_UP ({call.ended})"])), HUNG_UP, self._commit_heard(call, n)
             if not listen:
