@@ -67,6 +67,8 @@ def main(argv: list[str] | None = None) -> int:
     w.add_argument("--timeout", type=float, default=540)
 
     sub.add_parser("inbox", help="print unread DMs from the user without waiting")
+    rp = sub.add_parser("replies", help="a friend's messages sent after the alt's last message to them")
+    rp.add_argument("--to", required=True, help="friend username, display name or id")
     sub.add_parser("events", help="stream the user's DMs and incoming calls, one line each (for Claude Code's Monitor)")
     sub.add_parser("status", help="daemon and call state")
     sub.add_parser("stop", help="stop the background daemon (hangs up any call)")
@@ -110,6 +112,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.to:
             req["to"] = args.to
         return client.request(req, timeout + 90)
+    if cmd == "replies":
+        return client.request({"cmd": "replies", "to": args.to}, 60)
     if cmd == "wait":
         timeout = min(args.timeout, MAX_WAIT)
         return client.request({"cmd": "wait", "timeout": timeout}, timeout + 90)

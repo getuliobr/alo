@@ -161,9 +161,35 @@ class Daemon:
                 await self._ingest(msg)
 
     async def on_message(self, msg):
-        if self.dm is None or msg.channel.id != self.dm.id or msg.author.id != self.uid:
-            return
-        await self._ingest(msg)
+        if self.dm is not None and msg.channel.id == self.dm.id and msg.author.id == self.uid:
+            await self._ingest(msg)
+        elif msg.author.id in self._contacted() and getattr(msg.channel, "recipient", None) is not None:
+            if msg.channel.recipient.id == msg.author.id:
+                await self._ingest_other(msg)
+
+    def _contacted(self) -> set[int]:
+        return set(self._state.get("contacted") or [])
+
+    def _mark_contacted(self, user) -> None:
+        """Friends Claude called or messaged with --to: their DMs and calls show up, labelled CALLEE."""
+        if user.id != self.uid and user.id not in self._contacted():
+            self._state["contacted"] = sorted(self._contacted() | {user.id})
+            self._save_state()
+
+    async def _ingest_other(self, msg):
+        import discord
+
+        name = msg.author.name
+        if msg.type == discord.MessageType.call:
+            if msg.call is not None and msg.call.ended_timestamp is not None:
+                text = "[called the alt on Discord (missed call)]"
+            else:
+                text = f'[is calling the alt on Discord right now. `callme call "..." --to {name}` joins the call]'
+        else:
+            text = msg.content or ""
+            if msg.attachments:
+                text = (text + " " if text else "") + f"[{len(msg.attachments)} attachment(s), not downloaded]"
+        await self._add_inbox(msg.id, text or "[empty message]", msg.created_at, who=f"CALLEE {name}")
 
     async def on_typing(self, channel, user, when):
         if self.dm is not None and channel.id == self.dm.id and user.id == self.uid:
@@ -203,12 +229,12 @@ class Daemon:
                 parts.append(f"[attachment saved to {path}]")
         await self._add_inbox(msg.id, " ".join(parts) or "[empty message]", msg.created_at)
 
-    async def _add_inbox(self, msg_id: int, text: str, created: dt.datetime):
+    async def _add_inbox(self, msg_id: int, text: str, created: dt.datetime, who: str = "USER"):
         async with self.inbox_cond:
             # Startup catch-up and the live gateway can both deliver the same message.
             if msg_id <= (self._state.get("last_seen") or 0) or any(m["id"] == msg_id for m in self.inbox):
                 return
-            self.inbox.append({"id": msg_id, "text": text, "at": _hhmm(created)})
+            self.inbox.append({"id": msg_id, "text": text, "at": _hhmm(created), "who": who})
             self.last_message_at = time.monotonic()
             self.inbox_cond.notify_all()
 
@@ -425,7 +451,7 @@ class Daemon:
         for m in msgs:
             tag = " (sent before your message)" if before_id and m["id"] < before_id else ""
             text = " ⏎ ".join(m["text"].splitlines())
-            lines.append(f"USER ({m['at']}){tag}: {text}")
+            lines.append(f"{m.get('who', 'USER')} ({m['at']}){tag}: {text}")
         return "\n".join(lines)
 
     def _commit_msgs(self, msgs: list[dict]):
@@ -552,6 +578,33 @@ class Daemon:
                 body = (body + " " if body else "") + f"[{len(m.attachments)} attachment(s)]"
             lines.append(f"CALLEE {user.name} ({_hhmm(m.created_at)}): {body}")
         return f"SENT to {user.name}\n" + "\n".join(lines), OK, None
+
+    async def cmd_replies(self, to: str, limit: int = 20):
+        """Messages from a friend sent after the alt's last message to them (nothing older)."""
+        try:
+            user, dm = await self._target(to)
+        except LookupError as e:
+            return f"ERROR: {e}", ERROR, None
+        if user.id == self.uid:
+            return "ERROR: use `callme inbox` for the user's own messages", ERROR, None
+        recent = [m async for m in dm.history(limit=50)]  # newest first
+        theirs = []
+        for m in recent:
+            if m.author.id == self.client.user.id:
+                break
+            if m.author.id == user.id:
+                theirs.append(m)
+        else:
+            return f"NO_MESSAGE_FROM_ALT (the alt hasn't messaged {user.name} recently)", OK, None
+        if not theirs:
+            return f"NO_REPLY from {user.name} since the alt's last message", SILENCE, None
+        lines = []
+        for m in reversed(theirs[:limit]):
+            body = " ⏎ ".join((m.content or "").splitlines())
+            if m.attachments:
+                body = (body + " " if body else "") + f"[{len(m.attachments)} attachment(s)]"
+            lines.append(f"CALLEE {user.name} ({_hhmm(m.created_at)}): {body}")
+        return "\n".join(lines), OK, None
 
     async def cmd_ask(self, text: str, timeout: float = 540, files: list[str] | None = None, to: str | None = None):
         if to:
@@ -709,6 +762,7 @@ class Daemon:
             names = ", ".join(sorted(r.user.name for r in self.client.friends))
             raise LookupError(f"no single friend of the alt matches {to!r} (friends: {names})")
         user = matches[0]
+        self._mark_contacted(user)
         return user, user.dm_channel or await user.create_dm()
 
     async def cmd_call(self, text: str, ring: float = 45, wait: float = 60, lang: str | None = None, to: str | None = None):
