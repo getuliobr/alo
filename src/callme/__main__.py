@@ -7,6 +7,7 @@ Exit codes: 0 ok / got a reply, 1 error, 2 no answer or declined, 3 hung up / no
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 
 # Leave headroom under Claude Code's 10-minute Bash limit.
@@ -67,6 +68,8 @@ def main(argv: list[str] | None = None) -> int:
     w.add_argument("--timeout", type=float, default=540)
 
     sub.add_parser("inbox", help="print unread DMs from the user without waiting")
+    av = sub.add_parser("avatar", help="set the alt account's profile picture")
+    av.add_argument("path", help="PNG or JPEG file")
     rp = sub.add_parser("replies", help="a friend's messages sent after the alt's last message to them")
     rp.add_argument("--to", required=True, help="friend username, display name or id")
     sub.add_parser("events", help="stream the user's DMs and incoming calls, one line each (for Claude Code's Monitor)")
@@ -112,6 +115,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.to:
             req["to"] = args.to
         return client.request(req, timeout + 90)
+    if cmd == "avatar":
+        return client.request({"cmd": "avatar", "path": os.path.abspath(args.path)}, 60)
     if cmd == "replies":
         return client.request({"cmd": "replies", "to": args.to}, 60)
     if cmd == "wait":

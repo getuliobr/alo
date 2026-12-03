@@ -579,6 +579,18 @@ class Daemon:
             lines.append(f"CALLEE {user.name} ({_hhmm(m.created_at)}): {body}")
         return f"SENT to {user.name}\n" + "\n".join(lines), OK, None
 
+    async def cmd_avatar(self, path: str):
+        """Set the alt account's profile picture."""
+        try:
+            data = Path(path).expanduser().read_bytes()
+        except OSError as e:
+            return f"ERROR: {e}", ERROR, None
+        try:
+            await self.client.user.edit(avatar=data)
+        except Exception as e:
+            return f"ERROR: Discord refused the avatar: {e}", ERROR, None
+        return "AVATAR_SET", OK, None
+
     async def cmd_replies(self, to: str, limit: int = 20):
         """Messages from a friend sent after the alt's last message to them (nothing older)."""
         try:

@@ -356,8 +356,15 @@ class Listener:
             return False
 
     def is_speaking(self) -> bool:
+        """True while an utterance with real speech is open. A breath, click or background blip
+        opens an utterance too, but shouldn't hold back a reply that is already transcribed."""
         with self._lock:
-            return self._cur is not None
+            if self._cur is None:
+                return False
+            if self._voiced_frames * FRAME_SECONDS >= MIN_VOICED:
+                return True
+            # Just started: count it only while voice is still coming in.
+            return time.monotonic() - self._last_voiced < 0.35
 
     def drain(self) -> list[Utterance]:
         out = []
