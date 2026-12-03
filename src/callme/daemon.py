@@ -638,13 +638,19 @@ class Daemon:
                 await self.on_message(m)  # sent before our message: not part of the reply, queue it as usual
         if not got:
             return f"SENT to {user.name}\nNO_REPLY (waited {timeout:.0f}s)", SILENCE, None
+        # Queue the reply too, and mark it read only once the CLI has it, like ask/wait: if the CLI
+        # is gone by then, the reply stays for inbox/events instead of being lost.
+        for m in got:
+            await self._ingest_other(m)
+        ids = {m.id for m in got}
+        entries = [e for e in self.inbox if e["id"] in ids]
         lines = []
         for m in got:
             body = " ⏎ ".join((m.content or "").splitlines())
             if m.attachments:
                 body = (body + " " if body else "") + f"[{len(m.attachments)} attachment(s)]"
             lines.append(f"CALLEE {user.name} ({_hhmm(m.created_at)}): {body}")
-        return f"SENT to {user.name}\n" + "\n".join(lines), OK, None
+        return f"SENT to {user.name}\n" + "\n".join(lines), OK, self._commit_msgs(entries)
 
     def _ask_reply(self, msg) -> bool:
         """A DM (not a call notice) in someone's own DM channel: what `ask --to` returns as their reply."""
@@ -741,6 +747,7 @@ class Daemon:
         await mlx_worker.run(self.speaker.warm)
         await self.stt.warm()
         if self.cfg.get("filler", True) and not self.fillers:
+            fillers = {}  # set all at once: a cancelled call setup mustn't leave a language without them
             for lang, phrases in FILLERS.items():
                 clips = []
                 for phrase in phrases:
@@ -748,7 +755,8 @@ class Daemon:
                         clips.append(await mlx_worker.run(self.speaker.sentence, phrase, lang))
                     except Exception:
                         log.exception("filler synthesis failed")
-                self.fillers[lang] = clips
+                fillers[lang] = clips
+            self.fillers = fillers
 
     @staticmethod
     def _piece_lang(piece: str, lang: str) -> str:

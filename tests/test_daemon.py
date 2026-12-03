@@ -289,14 +289,31 @@ class DaemonTest(unittest.IsolatedAsyncioTestCase):
         # Back to back: the second lands before ask's next wait_for is registered.
         d.client.dispatch("message", dm_msg(101, friend, fdm, "yes"))
         d.client.dispatch("message", dm_msg(102, friend, fdm, "after 8"))
-        out, code, _ = await task
+        out, code, commit = await task
         self.assertEqual(code, D.OK)
         self.assertIn("yes", out)
         self.assertIn("after 8", out)
-        self.assertEqual(self.ids(), [])  # not queued for inbox/events as well
+        commit()  # the CLI got the reply
+        self.assertEqual(self.ids(), [])  # so inbox/events won't deliver it again
         d.client.dispatch("message", dm_msg(103, friend, fdm, "later message"))
         await asyncio.sleep(0.01)
         self.assertEqual(self.ids(), [103])  # once the ask is over, their DMs are queued again
+
+    async def test_ask_to_friend_reply_stays_queued_if_the_cli_never_got_it(self):
+        d = self.d
+        friend = SimpleNamespace(id=FRIEND, name="friend")
+        fdm = SimpleNamespace(id=50, recipient=friend)
+        d._state["contacted"] = [FRIEND]
+        d._target = mock.AsyncMock(return_value=(friend, fdm))
+        d._send = mock.AsyncMock(return_value=SimpleNamespace(id=100))
+        real_wait_for = d.client.wait_for
+        d.client.wait_for = lambda ev, check=None, timeout=None: real_wait_for(ev, check=check, timeout=min(timeout, 0.3))
+        task = asyncio.create_task(d.cmd_ask("Free tonight?", timeout=5, to="friend"))
+        await asyncio.sleep(0.05)
+        d.client.dispatch("message", dm_msg(101, friend, fdm, "yes"))
+        await task  # commit never called: the CLI went away
+        self.assertEqual(self.ids(), [101])
+        self.assertTrue(d.inbox[0]["who"].startswith("CALLEE"))
 
     # -- hangup and call setup (findings 7 and 8) ------------------------------------------------
 

@@ -20,6 +20,8 @@ class GuessLangTest(unittest.TestCase):
             "porque sim",
             "Vou fazê-los amanhã",
             "Me dá uma ideia de lugar para jantar hoje à noite?",
+            "Fui lá na Sé ontem comprar umas coisas",
+            "A Sé",
         ]:
             with self.subTest(text=text):
                 self.assertIn(guess_lang(text), ("pt", None))
@@ -28,6 +30,11 @@ class GuessLangTest(unittest.TestCase):
         self.assertEqual(guess_lang("Me dá uma ideia de lugar para jantar hoje à noite?"), "pt")
         self.assertEqual(guess_lang("Oi, tudo bem? Pode me ligar agora?"), "pt")
         self.assertEqual(guess_lang("Can you call me when it is done?"), "en")
+
+    def test_english_is_never_spanish(self):
+        for text in ["Hay fever again", "a con artist", "soy milk please"]:
+            with self.subTest(text=text):
+                self.assertNotEqual(guess_lang(text), "es")
 
     def test_nothing_to_go_on(self):
         self.assertIsNone(guess_lang(""))

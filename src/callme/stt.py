@@ -48,13 +48,13 @@ _EN_WORDS = set(
 )
 
 
-# Spanish-only words: nothing that is also Portuguese (está, nada, vamos, porque, mira...) or
-# English, and no los/las/la/lo, which the tokenizer also pulls out of Portuguese "vê-los".
+# Spanish-only words: nothing that is also Portuguese (está, nada, vamos, porque, mira, sé...) or
+# English (hay, soy, con), and no los/las/la/lo, which the tokenizer also pulls out of "vê-los".
 _ES_WORDS = set(
     "gracias hola pero muy usted ustedes bueno buena buenos buenas qué cómo dónde cuándo cuál quién "
-    "estoy soy voy eres hay el y tú también ahora entonces pues hoy ayer oye señor una es sí sé bien "
-    "eso esto con del hacer tengo tiene quiero puedo necesito llamar llamada mensaje muchas muchos ayuda "
-    "gusta creo hasta luego nosotros ellos aquí ahí".split()
+    "estoy voy eres el y tú también ahora entonces pues hoy ayer oye señor una es sí bien "
+    "eso esto del hacer tengo tiene quiero puedo necesito llamar llamada mensaje muchas muchos ayuda "
+    "gusta creo luego nosotros ellos aquí ahí".split()
 )
 
 
@@ -66,15 +66,16 @@ def guess_lang(text: str) -> str | None:
     """'pt', 'en', 'es' or None (can't tell), from common words and language-only letters.
 
     Spanish wins only on clear evidence: more Spanish-only signals than Portuguese and English
-    ones together. A call drops speech labelled with a language it doesn't expect, so short or
-    ambiguous Portuguese ("Vamos lá", "Está bom") must come out None, never 'es'.
+    ones together, and at least two of them unless the text is just a few words ("Gracias.").
+    A call drops speech labelled with a language it doesn't expect, so short or ambiguous
+    Portuguese ("Vamos lá", "Está bom") must come out None, never 'es'.
     """
     low = text.lower()
     words = re.findall(r"[\w']+", low)
     pt = sum(w in _PT_WORDS for w in words) + 2 * len(re.findall(r"[ãõçâêô]", low))
     en = sum(w in _EN_WORDS for w in words)
     es = sum(w in _ES_WORDS for w in words) + 2 * len(re.findall(r"[ñ¿¡]", low))
-    if es > pt + en:
+    if es > pt + en and (es >= 2 or len(words) <= 3):
         return "es"
     if pt == en or es >= max(pt, en):
         return None  # nothing to go on, or a tie
