@@ -56,6 +56,13 @@ TEXT `-` reads stdin. Use a heredoc for text with quotes.
 4. End with `callme hangup "…"` once the conversation is done. If the user hangs up, you get `HUNG_UP`; stop calling `say`.
 5. If a call sits with no command for 10 minutes, it hangs up by itself and DMs a note.
 
+**Answer fast.** Measured on 2026-12-03:
+- Hearing the end of a turn and transcribing it takes about 1.1 s.
+- The first spoken sentence takes about 0.2 s.
+- A plain reply turn takes Claude about 2 s.
+
+Most of the extra delay users hear comes from Claude doing other things between lines. So during a call, reply with the next `say` right away. Don't run status checks or other commands between turns unless the user asked for something, and keep your thinking short.
+
 Speaking style. This is a phone call:
 - Spell names the way they're pronounced. The `pronounce` map in the config respells them automatically, so add to it when the user says a name sounded wrong.
 - Speak in the user's language. They speak **Brazilian Portuguese** on calls, and the config default is `lang: pt`. Pass `--lang en` to switch to English. After that the voice follows the language Whisper last heard from the user.
