@@ -31,7 +31,8 @@ log = logging.getLogger("callme.tts")
 REVERB_REPO = "nativ-community/Reverb-TTS-bf16"
 REVERB_VOICES_REPO = "software-mansion/Reverb-TTS"
 DEFAULT_REVERB_VOICES = {"pt": "pt_male_standard", "en": "en_male_narrator_1"}
-LOCAL_VOICES = Path.home() / ".cache" / "call-me" / "voices"  # custom presets, e.g. custom_pt_1.json
+# Custom presets (e.g. custom_pt_1.json): the repo's voices/ folder, then ~/.cache/call-me/voices.
+LOCAL_VOICE_DIRS = [Path(__file__).resolve().parents[2] / "voices", Path.home() / ".cache" / "call-me" / "voices"]
 
 _URL = re.compile(r"https?://\S+")
 _MARKDOWN = re.compile(r"[`*_#>|~]+")
@@ -120,9 +121,10 @@ class Reverb:
         p = Path(name).expanduser()
         if p.suffix == ".json" and p.exists():
             return p
-        local = LOCAL_VOICES / f"{name}.json"
-        if local.exists():
-            return local
+        for d in LOCAL_VOICE_DIRS:
+            local = d / f"{name}.json"
+            if local.exists():
+                return local
         from huggingface_hub import hf_hub_download
 
         return Path(hf_hub_download(REVERB_VOICES_REPO, f"voices/{name}.json", local_files_only=True))
