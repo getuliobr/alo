@@ -1,16 +1,16 @@
 """Speech-to-text with local Whisper (mlx-whisper, large-v3-turbo from the Hugging Face cache).
 
-Runs fully offline. The model is loaded on first use and stays loaded. All calls go through one
-worker thread so MLX always runs on the same thread.
+Runs fully offline. The model is loaded on first use and stays loaded. All calls go through the
+shared MLX worker thread (mlx_worker), which TTS uses too.
 """
 
 from __future__ import annotations
 
-import asyncio
 import os
 import re
 import subprocess
-from concurrent.futures import ThreadPoolExecutor
+
+from . import mlx_worker
 
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
@@ -33,10 +33,14 @@ def _norm(text: str) -> str:
 class Transcriber:
     def __init__(self, model: str = MODEL):
         self.model = model
-        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="whisper")
         self._loaded = False
 
     def _transcribe_array(self, audio, lang: str | None) -> tuple[str, str | None]:
+        text, detected, _ = self._transcribe_scored(audio, lang)
+        return text, detected
+
+    def _transcribe_scored(self, audio, lang: str | None) -> tuple[str, str | None, float]:
+        """(text, language, mean log-probability). Drops segments Whisper itself doubts."""
         import mlx_whisper
 
         result = mlx_whisper.transcribe(
@@ -47,8 +51,17 @@ class Transcriber:
             verbose=None,
         )
         self._loaded = True
-        text = (result.get("text") or "").strip()
-        return text, result.get("language")
+        detected = result.get("language")
+        kept = [
+            seg
+            for seg in result.get("segments") or []
+            if seg.get("avg_logprob", 0) > -0.9
+            and seg.get("compression_ratio", 0) < 2.4
+            and seg.get("no_speech_prob", 0) < 0.6
+        ]
+        text = "".join(seg.get("text", "") for seg in kept).strip()
+        score = sum(seg.get("avg_logprob", 0) for seg in kept) / len(kept) if kept else -9.0
+        return text, detected, score
 
     def _pcm48_to_16k(self, pcm: bytes):
         import numpy as np
@@ -74,6 +87,15 @@ class Transcriber:
             return "", detected
         return text, detected
 
+    def _run_pcm16(self, pcm16: bytes, lang: str | None) -> tuple[str, str | None, float]:
+        import numpy as np
+
+        audio = np.frombuffer(pcm16, dtype="<i2").astype(np.float32) / 32768.0
+        text, detected, score = self._transcribe_scored(audio, lang)
+        if _norm(text) in _HALLUCINATIONS:
+            return "", detected, score
+        return text, detected, score
+
     def _run_file(self, path: str, lang: str | None) -> tuple[str, str | None]:
         return self._transcribe_array(self._file_to_16k(path), lang)
 
@@ -84,10 +106,15 @@ class Transcriber:
             self._transcribe_array(np.zeros(16_000, dtype=np.float32), "en")
 
     async def warm(self) -> None:
-        await asyncio.get_running_loop().run_in_executor(self._pool, self._warm)
+        await mlx_worker.run(self._warm)
 
     async def pcm(self, pcm: bytes, lang: str | None = None) -> tuple[str, str | None]:
-        return await asyncio.get_running_loop().run_in_executor(self._pool, self._run_pcm, pcm, lang)
+        """48 kHz stereo s16le."""
+        return await mlx_worker.run(self._run_pcm, pcm, lang)
+
+    async def pcm16(self, pcm16: bytes, lang: str | None = None) -> tuple[str, str | None, float]:
+        """16 kHz mono s16le -> (text, language, mean log-probability)."""
+        return await mlx_worker.run(self._run_pcm16, pcm16, lang)
 
     async def file(self, path: str, lang: str | None = None) -> tuple[str, str | None]:
-        return await asyncio.get_running_loop().run_in_executor(self._pool, self._run_file, path, lang)
+        return await mlx_worker.run(self._run_file, path, lang)

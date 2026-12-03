@@ -10,19 +10,23 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import fcntl
+import io
 import json
 import logging
 import os
+import random
 import signal
 import time
 import traceback
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import mlx_worker
 from .common import STATE_DIR, load_opus, require_config, voice_for
 from .stt import Transcriber
-from .tts import synthesize
-from .voice import Listener, Utterance, play_pcm, ring_and_wait, user_in_call, wait_encrypted
+from .tts import Speaker
+from .turn import SmartTurn, make_vad, pcm16_to_float
+from .voice import END_SILENCE, Listener, Utterance, play_pcm, play_stream, ring_and_wait, user_in_call, wait_encrypted
 
 SOCK = STATE_DIR / "daemon.sock"
 LOCK = STATE_DIR / "daemon.lock"
@@ -34,6 +38,10 @@ IDLE_EXIT = 2 * 3600  # daemon exits after this long with no requests and no cal
 CALL_IDLE_HANGUP = 10 * 60  # hang up if Claude sends no call command for this long
 HANGUP_DEBOUNCE = 2.0  # the user must be out of the call this long before we call it a hang-up
 DM_CHUNK = 1900
+TURN_COMPLETE = 0.55  # Smart Turn probability above which a pause ends the user's turn
+TURN_FALLBACK = 1.2  # silence that ends a turn when Smart Turn thinks the user isn't done
+# Short sounds played the moment the user's turn ends, so the line isn't silent while Claude thinks.
+FILLERS = {"pt": ["Hmm.", "Uhum.", "Hum, tá."], "en": ["Hmm.", "Mm-hmm.", "Okay."]}
 
 # Exit codes the CLI passes through.
 OK, ERROR, NO_ANSWER, HUNG_UP, SILENCE = 0, 1, 2, 3, 4
@@ -68,6 +76,7 @@ class Call:
         self.started = time.monotonic()
         self.last_activity = time.monotonic()
         self.left_since: float | None = None
+        self.spec: dict[tuple[int, int], asyncio.Task] = {}  # speculative transcriptions by utterance key
 
 
 class Daemon:
@@ -78,6 +87,11 @@ class Daemon:
         self.uid = int(cfg["user_id"])
         self.client = discord.Client()
         self.stt = Transcriber()
+        self.speaker = Speaker(cfg)
+        self.turn: SmartTurn | None = None
+        self._turn_loaded = False
+        self.fillers: dict[str, list[bytes]] = {}
+        self.stt_inflight = 0
         self.user = None
         self.dm = None
         self.call: Call | None = None
@@ -187,6 +201,9 @@ class Daemon:
 
     async def _add_inbox(self, msg_id: int, text: str, created: dt.datetime):
         async with self.inbox_cond:
+            # Startup catch-up and the live gateway can both deliver the same message.
+            if msg_id <= (self._state.get("last_seen") or 0) or any(m["id"] == msg_id for m in self.inbox):
+                return
             self.inbox.append({"id": msg_id, "text": text, "at": _hhmm(created)})
             self.last_message_at = time.monotonic()
             self.inbox_cond.notify_all()
@@ -206,9 +223,11 @@ class Daemon:
         now = time.monotonic()
         if call is not None and call.ended is None:
             call.listener.poll()
-            for utt in call.listener.drain():
-                call.pending += 1
-                asyncio.create_task(self._transcribe(call, utt))
+            if self.turn is not None:
+                snap = call.listener.pause_snapshot()
+                if snap:
+                    asyncio.create_task(self._check_turn(call, *snap))
+            self._drain(call)
             if not call.vc.is_connected():
                 await self._end_call(call, "dropped")
             elif not user_in_call(call.dm, call.uid):
@@ -227,17 +246,72 @@ class Daemon:
             log.warning("idle for %ss, exiting", IDLE_EXIT)
             self.stopping.set()
 
+    def _drain(self, call: Call) -> None:
+        for utt in call.listener.drain():
+            call.pending += 1
+            asyncio.create_task(self._transcribe(call, utt))
+
+    async def _stt(self, pcm16: bytes) -> tuple[str, str | None, float]:
+        self.stt_inflight += 1
+        try:
+            return await self.stt.pcm16(pcm16)
+        finally:
+            self.stt_inflight -= 1
+
+    async def _stt_forced(self, pcm16: bytes, lang: str) -> tuple[str, str | None, float]:
+        self.stt_inflight += 1
+        try:
+            text, _, score = await self.stt.pcm16(pcm16, lang)
+            return text, lang, score
+        finally:
+            self.stt_inflight -= 1
+
+    async def _check_turn(self, call: Call, key: tuple[int, int], pcm16: bytes):
+        """At a short pause: end the turn now if Smart Turn says the user finished; otherwise start
+        transcribing what we have, in case the pause turns out to be the end."""
+        try:
+            loop = asyncio.get_running_loop()
+            p = await loop.run_in_executor(None, self.turn.complete_probability, pcm16_to_float(pcm16))
+        except Exception:
+            log.exception("smart turn failed")
+            return
+        if call.ended:
+            return
+        if p >= TURN_COMPLETE:
+            if call.listener.close_if(key):
+                self._drain(call)
+        elif self.stt_inflight == 0 and key not in call.spec:
+            call.spec[key] = asyncio.create_task(self._stt(pcm16))
+
     async def _transcribe(self, call: Call, utt: Utterance):
         text, lang = "", None
+        task = call.spec.pop(utt.key, None)
+        for k in [k for k in call.spec if k[0] <= utt.key[0]]:
+            call.spec.pop(k, None)  # stale guesses for earlier audio of this utterance
+        score = -9.0
         try:
-            text, lang = await self.stt.pcm(utt.pcm)
+            text, lang, score = await task if task else await self._stt(utt.pcm16)
         except Exception:
             log.exception("transcription failed")
+        langs = set(self.cfg.get("langs") or ("pt", "en"))
+        if text and lang and lang not in langs:
+            # Short Portuguese is sometimes detected as Galician/Spanish: retry in the call's
+            # language and keep it only if Whisper is confident; otherwise it's background noise.
+            first = (text, lang)
+            try:
+                text, lang, score = await self._stt_forced(utt.pcm16, self.lang or "pt")
+            except Exception:
+                text, score = "", -9.0
+            if score <= -0.5:
+                log.warning("dropped %s speech (probably background): %r", first[1], first[0])
+                text = ""
         async with call.changed:
             call.pending -= 1
             if text:
                 call.heard.append(Heard(text, lang, utt.started, utt.ended))
-                if call.uid == self.uid and lang and lang in {**self.cfg.get("voices", {}), "en": 1, "pt": 1}:
+                # Switch the voice's language only on a clear, longer sentence from the user.
+                clear = score > -0.4 and len(text) >= 15 and utt.ended - utt.started >= 1.2
+                if call.uid == self.uid and lang in langs and clear:
                     self.lang = lang
             call.changed.notify_all()
 
@@ -432,11 +506,69 @@ class Daemon:
         call = self.call
         return call if call is not None and call.ended is None else None
 
-    async def _tts(self, text: str, lang: str | None) -> bytes:
+    def _use_lang(self, lang: str | None) -> str:
         if lang:
             self.lang = lang
-        lang = lang or self.lang
-        return await asyncio.get_running_loop().run_in_executor(None, synthesize, text, lang, self.cfg)
+        return lang or self.lang or "en"
+
+    async def _ensure_models(self) -> None:
+        """Load Smart Turn, Reverb, Whisper and the filler clips (first call only takes a few seconds)."""
+        if not self._turn_loaded:
+            self._turn_loaded = True
+            self.turn = await asyncio.get_running_loop().run_in_executor(None, SmartTurn.load)
+        await mlx_worker.run(self.speaker.warm)
+        await self.stt.warm()
+        if self.cfg.get("filler", True) and not self.fillers:
+            for lang, phrases in FILLERS.items():
+                clips = []
+                for phrase in phrases:
+                    try:
+                        clips.append(await mlx_worker.run(self.speaker.sentence, phrase, lang))
+                    except Exception:
+                        log.exception("filler synthesis failed")
+                self.fillers[lang] = clips
+
+    async def _render(self, text: str, lang: str | None) -> bytes:
+        lang = self._use_lang(lang)
+        out = []
+        for piece in self.speaker.pieces(text):
+            out.append(await mlx_worker.run(self.speaker.sentence, piece, lang))
+        return b"".join(out)
+
+    def _play_filler(self, call: Call) -> None:
+        from discord.ext.native_voice import PCMMediaSource
+
+        clips = self.fillers.get("pt" if (self.lang or "").startswith("pt") else "en")
+        if not clips or call.ended or call.vc.is_playing():
+            return
+        try:
+            call.vc.play(PCMMediaSource(io.BytesIO(random.choice(clips))))
+        except Exception:
+            log.debug("filler failed", exc_info=True)
+
+    async def _speak_text(self, call: Call, text: str, lang: str | None) -> bool:
+        """Say `text`, starting with the first sentence while the rest are generated."""
+        pieces = self.speaker.pieces(text)
+        if not pieces:
+            return call.ended is None
+        lang = self._use_lang(lang)
+        call.last_activity = time.monotonic()
+        first = await mlx_worker.run(self.speaker.sentence, pieces[0], lang)
+
+        async def rest():
+            for piece in pieces[1:]:
+                if call.ended:
+                    return
+                yield await mlx_worker.run(self.speaker.sentence, piece, lang)
+
+        try:
+            await play_stream(call.vc, first, rest())
+        except Exception:
+            if call.ended:
+                return False
+            raise
+        call.last_activity = time.monotonic()
+        return call.ended is None
 
     def _format_heard(self, call: Call, since: float | None) -> tuple[str, int]:
         n = len(call.heard)
@@ -481,6 +613,8 @@ class Daemon:
         if not any(h.ended >= since for h in call.heard[call.consumed : n]):
             out = "\n".join(filter(None, [text, f"SILENCE (no reply in {wait:.0f}s; the user is still on the call)"]))
             return out, SILENCE, self._commit_heard(call, n)
+        if self.cfg.get("filler", True):
+            self._play_filler(call)
         return text, OK, self._commit_heard(call, n)
 
     async def _speak(self, call: Call, pcm: bytes) -> bool:
@@ -525,8 +659,7 @@ class Daemon:
                     await vc.disconnect(force=True)
                 except Exception:
                     pass
-            asyncio.create_task(self.stt.warm())
-            pcm = await self._tts(text, lang)
+            render = asyncio.create_task(self._prepare_opening(text, lang))
             vc = await dm.connect(cls=VoiceClient, timeout=30)
             result = await ring_and_wait(dm, user.id, ring)
             if result.outcome != "answered":
@@ -539,12 +672,14 @@ class Daemon:
                 hint = "" if result.saw_ringing else f" Discord never showed {user.name} as ringing."
                 return f"{result.outcome.upper()} after {result.waited:.0f}s.{hint}", NO_ANSWER, None
 
-            listener = Listener(user.id)
+            listener = Listener(user.id, vad=make_vad(), end_silence=END_SILENCE)
             listener.attach(vc)
             call = self.call = Call(dm, user.id, vc, listener)
             if not await wait_encrypted(vc):
                 log.warning("DAVE not ready after 6s; speaking anyway")
-            await asyncio.sleep(0.3)
+            pcm = await render
+            listener.end_silence = TURN_FALLBACK if self.turn else END_SILENCE
+            await asyncio.sleep(0.2)
             since = time.monotonic()
             if not await self._speak(call, pcm):
                 return f"HUNG_UP ({call.ended})", HUNG_UP, None
@@ -552,14 +687,17 @@ class Daemon:
             who = "" if user.id == self.uid else f" ({user.name})"
             return f"ANSWERED{who} after {result.waited:.0f}s\n{out}", code, commit
 
+    async def _prepare_opening(self, text: str, lang: str | None) -> bytes:
+        await self._ensure_models()
+        return await self._render(text, lang)
+
     async def cmd_say(self, text: str, wait: float = 60, listen: bool = True, lang: str | None = None):
         async with self.call_lock:
             call = self._live_call()
             if not call:
                 return "NOT_IN_CALL (the call has ended; use `callme call` to ring again)", HUNG_UP, None
-            pcm = await self._tts(text, lang)
             since = time.monotonic()
-            if not await self._speak(call, pcm):
+            if not await self._speak_text(call, text, lang):
                 text_, n = self._format_heard(call, since)
                 return "\n".join(filter(None, [text_, f"HUNG_UP ({call.ended})"])), HUNG_UP, self._commit_heard(call, n)
             if not listen:
@@ -579,7 +717,7 @@ class Daemon:
         if not call:
             return "NOT_IN_CALL", OK, None
         if text:
-            await self._speak(call, await self._tts(text, lang))
+            await self._speak_text(call, text, lang)
         heard, n = self._format_heard(call, None)
         await self._end_call(call, "hung up by Claude")
         return "\n".join(filter(None, [heard, "HUNG_UP"])), OK, self._commit_heard(call, n)
@@ -591,7 +729,10 @@ class Daemon:
         lines = [
             f"alt: {self.client.user} -> user: {self.user} ({self.uid})",
             f"daemon up {int(time.monotonic() - self.started_at)}s; unread DMs: {len(self.inbox)}",
-            f"speaking language: {self.lang or 'en (default)'} (voice {voice_for(self.lang, self.cfg)})",
+            f"speaking language: {self.lang or 'en (default)'}; tts: {self.speaker.engine}"
+            + ("" if self.speaker.engine == "reverb" else f" (voice {voice_for(self.lang, self.cfg)})"),
+            f"end-of-turn: {'Smart Turn + Silero VAD' if self.turn else 'silence timer (models load on the first call)'}"
+            f"; filler sounds: {'on' if self.cfg.get('filler', True) else 'off'}",
         ]
         if call:
             lines.append(
@@ -632,11 +773,17 @@ def run() -> int:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     os.chmod(STATE_DIR, 0o700)
     lock = open(LOCK, "w")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        print("call-me daemon already running")
-        return 0
+    # A previous daemon may still be shutting down (socket gone, lock not yet released): wait for it.
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if SOCK.exists() or time.monotonic() > deadline:
+                print("call-me daemon already running")
+                return 0
+            time.sleep(0.25)
     lock.write(str(os.getpid()))
     lock.flush()
 

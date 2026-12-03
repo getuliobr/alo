@@ -13,6 +13,8 @@ dependencies = [
 
 [project.optional-dependencies]
 stt = ["mlx-whisper", "numpy"]
+# Faster, more natural call audio: Reverb TTS (MLX), Parakeet STT (MLX), Silero VAD + Smart Turn (ONNX).
+fast = ["mlx-audio>=0.6.9", "verbalis", "parakeet-mlx>=0.8.0", "silero-vad-lite", "onnxruntime"]
 
 [tool.uv]
 package = false

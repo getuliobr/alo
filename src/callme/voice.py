@@ -22,6 +22,10 @@ END_SILENCE = 1.6
 # RMS (16-bit) above which a 20 ms frame counts as voice. Measured on a phone call: speech
 # 500-4000, the silence frames the client keeps sending between words stay under ~100.
 VOICE_RMS = 350
+# Silero VAD probability above which a frame counts as speech (when the VAD is available).
+VAD_THRESHOLD = 0.5
+# A pause this long after speech triggers an end-of-turn check (Smart Turn).
+PAUSE_CHECK = 0.2
 # Utterances with less voiced audio than this are clicks or coughs and get dropped.
 MIN_VOICED = 0.3
 MAX_UTTERANCE = 90.0
@@ -114,11 +118,69 @@ async def play_pcm(vc, pcm: bytes) -> None:
         raise err
 
 
+class StreamPCM:
+    """File-like PCM buffer fed while playing: plays silence on underrun until finish() is called."""
+
+    def __init__(self):
+        self._buf = bytearray()
+        self._lock = threading.Lock()
+        self._done = False
+
+    def feed(self, data: bytes) -> None:
+        with self._lock:
+            self._buf += data
+
+    def finish(self) -> None:
+        with self._lock:
+            self._done = True
+
+    def read(self, n: int) -> bytes:
+        with self._lock:
+            if len(self._buf) >= n:
+                out = bytes(self._buf[:n])
+                del self._buf[:n]
+                return out
+            if self._done:
+                out = bytes(self._buf)
+                self._buf.clear()
+                return out
+        return b"\x00" * n
+
+
+async def play_stream(vc, first: bytes, rest) -> None:
+    """Start playing `first` right away and append each PCM chunk from the async iterator `rest`."""
+    from discord.ext.native_voice import PCMMediaSource
+
+    loop = asyncio.get_running_loop()
+    done = loop.create_future()
+
+    def after(err):
+        loop.call_soon_threadsafe(lambda: done.done() or done.set_result(err))
+
+    stream = StreamPCM()
+    stream.feed(first)
+    if vc.is_playing():
+        vc.stop()
+    vc.play(PCMMediaSource(stream), after=after)
+    try:
+        async for chunk in rest:
+            if done.done():
+                break
+            stream.feed(chunk)
+    finally:
+        stream.finish()
+    err = await done
+    if err:
+        raise err
+
+
 @dataclass
 class Utterance:
-    pcm: bytes
+    pcm: bytes  # 48 kHz stereo s16le
+    pcm16: bytes  # 16 kHz mono s16le, for VAD/turn detection/STT
     started: float  # time.monotonic()
     ended: float
+    key: tuple[int, int]  # (utterance number, voiced frames): identifies this exact audio
 
 
 class Listener:
@@ -129,9 +191,17 @@ class Listener:
     when the user's client stops sending packets altogether.
     """
 
-    def __init__(self, user_id: int, *, end_silence: float = END_SILENCE, keep_packet_log: bool = False):
+    def __init__(self, user_id: int, *, end_silence: float = END_SILENCE, vad=None, keep_packet_log: bool = False):
         self.user_id = user_id
         self.end_silence = end_silence
+        self.vad = vad
+        self._rc_state = None
+        self._vbuf = bytearray()
+        self._vad_prob = 0.0
+        self._pre16: collections.deque[bytes] = collections.deque(maxlen=PRE_ROLL_FRAMES)
+        self._cur16: list[bytes] = []
+        self._utt_no = 0
+        self._checked: tuple[int, int] | None = None
         self.keep_packet_log = keep_packet_log
         self.utterances: queue.SimpleQueue[Utterance] = queue.SimpleQueue()
         self.packet_log: list[dict] = []
@@ -197,20 +267,37 @@ class Listener:
             return
         now = time.monotonic()
         rms = audioop.rms(pcm, 2)
-        voiced = rms >= VOICE_RMS
+        mono = audioop.tomono(pcm, 2, 0.5, 0.5)
+        pcm16, self._rc_state = audioop.ratecv(mono, 2, 1, SAMPLE_RATE, 16_000, self._rc_state)
+        if self.vad is not None:
+            self._vbuf += pcm16
+            win = self.vad.window_size_samples * 2
+            while len(self._vbuf) >= win:
+                chunk = array.array("h", bytes(self._vbuf[:win]))
+                del self._vbuf[:win]
+                floats = array.array("f", (x / 32768.0 for x in chunk))
+                self._vad_prob = self.vad.process(floats)
+            voiced = self._vad_prob >= VAD_THRESHOLD and rms >= 60
+        else:
+            voiced = rms >= VOICE_RMS
         with self._lock:
             self.total_packets += 1
             if self.keep_packet_log and len(self.packet_log) < 5000:
-                self.packet_log.append({"t": round(now, 3), "rms": rms, "seq": packet.sequence})
+                self.packet_log.append({"t": round(now, 3), "rms": rms, "vad": round(self._vad_prob, 2), "seq": packet.sequence})
             if self._cur is None:
                 if not voiced:
                     self._pre.append(pcm)
+                    self._pre16.append(pcm16)
                     return
                 self._cur = list(self._pre)
+                self._cur16 = list(self._pre16)
                 self._pre.clear()
+                self._pre16.clear()
                 self._started = now
                 self._voiced_frames = 0
+                self._utt_no += 1
             self._cur.append(pcm)
+            self._cur16.append(pcm16)
             if voiced:
                 self._last_voiced = now
                 self._voiced_frames += 1
@@ -224,16 +311,49 @@ class Listener:
             return
         if now - self._last_voiced < self.end_silence and now - self._started < MAX_UTTERANCE:
             return
+        self._close()
+
+    def _close(self) -> None:
         if self._voiced_frames * FRAME_SECONDS >= MIN_VOICED:
-            pcm = b"".join(self._cur[: self._voiced_upto + TAIL_FRAMES])
-            self.utterances.put(Utterance(pcm, self._started, self._last_voiced))
+            end = self._voiced_upto + TAIL_FRAMES
+            self.utterances.put(
+                Utterance(
+                    b"".join(self._cur[:end]),
+                    b"".join(self._cur16[:end]),
+                    self._started,
+                    self._last_voiced,
+                    (self._utt_no, self._voiced_frames),
+                )
+            )
         else:
             self.dropped_short += 1
         self._cur = None
+        self._cur16 = []
 
     def poll(self) -> None:
         with self._lock:
             self._maybe_close(time.monotonic())
+
+    def pause_snapshot(self) -> tuple[tuple[int, int], bytes] | None:
+        """At a short pause after new speech, return (key, 16 kHz audio so far) once per pause."""
+        with self._lock:
+            if self._cur is None or self._voiced_frames * FRAME_SECONDS < MIN_VOICED:
+                return None
+            if time.monotonic() - self._last_voiced < PAUSE_CHECK:
+                return None
+            key = (self._utt_no, self._voiced_frames)
+            if self._checked == key:
+                return None
+            self._checked = key
+            return key, b"".join(self._cur16[: self._voiced_upto + TAIL_FRAMES])
+
+    def close_if(self, key: tuple[int, int]) -> bool:
+        """End the current utterance now if no speech arrived since `key` was taken."""
+        with self._lock:
+            if self._cur is not None and (self._utt_no, self._voiced_frames) == key:
+                self._close()
+                return True
+            return False
 
     def is_speaking(self) -> bool:
         with self._lock:

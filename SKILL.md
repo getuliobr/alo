@@ -6,8 +6,14 @@ description: Reach the user on Discord when they're away from the terminal. Ring
 # call-me
 
 A selfbot on the user's **alt Discord account** calls and DMs their **main account**. Everything runs
-on this Mac: the alt's login, TTS (macOS `say`), and speech-to-text (Whisper large-v3-turbo through MLX,
-offline). Nothing goes to any service except Discord itself.
+on this Mac:
+- the alt's login;
+- the voice, Reverb TTS on MLX;
+- speech-to-text, Whisper large-v3-turbo on MLX;
+- end-of-turn detection, Silero VAD plus Smart Turn.
+
+Nothing goes to any service except Discord itself. The first call of a daemon's life loads the
+models while the phone rings.
 
 The CLI is `~/.claude/skills/call-me/callme`. A background daemon holds the Discord connection.
 The first command starts it (about 3 s), and it exits after 2 idle hours.
@@ -51,8 +57,11 @@ TEXT `-` reads stdin. Use a heredoc for text with quotes.
 5. If a call sits with no command for 10 minutes, it hangs up by itself and DMs a note.
 
 Speaking style. This is a phone call:
+- Spell names the way they're pronounced. The `pronounce` map in the config respells them automatically, so add to it when the user says a name sounded wrong.
 - Speak in the user's language. They speak **Brazilian Portuguese** on calls, and the config default is `lang: pt`. Pass `--lang en` to switch to English. After that the voice follows the language Whisper last heard from the user.
 - One to three short sentences per turn. No markdown, code, paths or URLs: they get read aloud badly or skipped. Send those with `callme send` and say "te mandei no Discord".
+- A short "hmm" plays automatically when the user's turn ends. Don't add your own filler words at the start of replies.
+- Other people near the user's phone can show up as `USER` lines. If a line doesn't fit the conversation, it's probably background, so don't act on it.
 - Transcripts come from speech recognition and can be wrong. Read back names, numbers and file names before acting on them. Confirm anything destructive or irreversible explicitly.
 
 If `call` returns `NO_ANSWER`/`DECLINED`, fall back to text: `callme ask "…"`.
