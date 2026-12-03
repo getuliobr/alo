@@ -16,8 +16,10 @@ Everything is local:
   through `mlx-audio`, about 0.2–0.5 s per sentence. Sentences play as soon as they're ready. The
   weights are CC BY-NC 4.0, non-commercial. If Reverb's model isn't downloaded, it falls back to
   macOS `say`.
-- **Speech-to-text:** Whisper large-v3-turbo through `mlx-whisper`, offline. It starts
-  transcribing at pauses, so the text is often ready when you stop.
+- **Speech-to-text:** [Parakeet TDT 0.6B v3](https://huggingface.co/mlx-community/parakeet-tdt-0.6b-v3)
+  through `parakeet-mlx`, offline, about 0.1 s per turn. It covers 25 European languages, including
+  Portuguese and English. It also starts transcribing at pauses. Whisper large-v3-turbo
+  (`mlx-whisper`) is the fallback when Parakeet isn't downloaded; set `CALLME_STT=whisper` to force it.
 - **End of turn:** [Silero VAD](https://github.com/snakers4/silero-vad) detects speech, and
   [Smart Turn v3](https://github.com/pipecat-ai/smart-turn) decides at each 0.2 s pause whether
   you finished. Both are small ONNX models. When Smart Turn isn't sure, a 1.2 s silence ends the
@@ -29,10 +31,10 @@ Everything is local:
 1. Install the requirements: `brew install opus ffmpeg uv`.
 2. Create the environment: `cd ~/Documents/call-me && uv sync --python 3.13 --extra stt --extra fast`.
    It takes about 860 MB. Torch is excluded on purpose.
-3. Download the models (about 1.4 GB), once:
+3. Download the models (about 3.3 GB), once:
    ```sh
    .venv/bin/python -c "from huggingface_hub import snapshot_download as s, hf_hub_download as h; \
-   s('mlx-community/whisper-large-v3-turbo'); s('nativ-community/Reverb-TTS-bf16'); \
+   s('mlx-community/parakeet-tdt-0.6b-v3'); s('nativ-community/Reverb-TTS-bf16'); \
    [h('software-mansion/Reverb-TTS', f'voices/{v}.json') for v in ('pt_male_standard','en_male_narrator_1')]; \
    h('pipecat-ai/smart-turn-v3', 'smart-turn-v3.2-cpu.onnx')"
    ```
@@ -65,7 +67,7 @@ See [SKILL.md](SKILL.md) for the commands and how Claude is meant to use them.
 | `tts` | `reverb` (default when downloaded) or `say`. |
 | `reverb_voices` | For example `{"pt": "pt_female_standard"}`. Any preset from `software-mansion/Reverb-TTS/voices/`. |
 | `pronounce` | Respellings for the voice, for example `{"Getulio": "Getúlio"}`. |
-| `langs` | Languages accepted from speech recognition (default `["pt", "en"]`). Others are treated as background noise. |
+| `langs` | Languages accepted from speech recognition (default `["pt", "en"]`). Speech recognized as another language, or with low confidence, is treated as background noise. |
 | `filler` | `false` turns off the "hmm" at the end of your turn. |
 
 ## Swapping the voice

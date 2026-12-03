@@ -40,6 +40,7 @@ CALL_IDLE_HANGUP = 10 * 60  # hang up if Claude sends no call command for this l
 HANGUP_DEBOUNCE = 2.0  # the user must be out of the call this long before we call it a hang-up
 DM_CHUNK = 1900
 TURN_COMPLETE = 0.55  # Smart Turn probability above which a pause ends the user's turn
+MIN_CONFIDENCE = 0.45  # transcripts below this (0-1) are treated as noise
 TURN_FALLBACK = 1.2  # silence that ends a turn when Smart Turn thinks the user isn't done
 # Short sounds played the moment the user's turn ends, so the line isn't silent while Claude thinks.
 FILLERS = {"pt": ["Hmm.", "Uhum.", "Hum, tá."], "en": ["Hmm.", "Mm-hmm.", "Okay."]}
@@ -301,23 +302,29 @@ class Daemon:
         reused = task is not None
         for k in [k for k in call.spec if k[0] <= utt.key[0]]:
             call.spec.pop(k, None)  # stale guesses for earlier audio of this utterance
-        score = -9.0
+        conf = 0.0
         try:
-            text, lang, score = await task if task else await self._stt(utt.pcm16)
+            text, lang, conf = await task if task else await self._stt(utt.pcm16)
         except Exception:
             log.exception("transcription failed")
         langs = set(self.cfg.get("langs") or ("pt", "en"))
         if text and lang and lang not in langs:
-            # Short Portuguese is sometimes detected as Galician/Spanish: retry in the call's
-            # language and keep it only if Whisper is confident; otherwise it's background noise.
             first = (text, lang)
-            try:
-                text, lang, score = await self._stt_forced(utt.pcm16, self.lang or "pt")
-            except Exception:
-                text, score = "", -9.0
-            if score <= -0.5:
+            if self.stt.engine == "whisper":
+                # Whisper sometimes labels short Portuguese as Galician/Spanish: retry in the
+                # call's language and keep it only if confident.
+                try:
+                    text, lang, conf = await self._stt_forced(utt.pcm16, self.lang or "pt")
+                except Exception:
+                    text, conf = "", 0.0
+            else:
+                text = ""  # Parakeet's language comes from the words, so this really is another language
+            if conf <= MIN_CONFIDENCE + 0.15 or not text:
                 log.warning("dropped %s speech (probably background): %r", first[1], first[0])
                 text = ""
+        if text and conf < MIN_CONFIDENCE:
+            log.warning("dropped low-confidence speech (%.2f): %r", conf, text)
+            text = ""
         self._timing(
             kind="utterance",
             spoke=utt.ended - utt.started,
@@ -331,7 +338,7 @@ class Daemon:
             if text:
                 call.heard.append(Heard(text, lang, utt.started, utt.ended))
                 # Switch the voice's language only on a clear, longer sentence from the user.
-                clear = score > -0.4 and len(text) >= 15 and utt.ended - utt.started >= 1.2
+                clear = conf > 0.67 and len(text) >= 15 and utt.ended - utt.started >= 1.2
                 if call.uid == self.uid and lang in langs and clear:
                     self.lang = lang
             call.changed.notify_all()
@@ -802,6 +809,7 @@ class Daemon:
             f"daemon up {int(time.monotonic() - self.started_at)}s; unread DMs: {len(self.inbox)}",
             f"speaking language: {self.lang or 'en (default)'}; tts: {self.speaker.engine}"
             + ("" if self.speaker.engine == "reverb" else f" (voice {voice_for(self.lang, self.cfg)})"),
+            f"speech recognition: {self.stt.engine}; "
             f"end-of-turn: {'Smart Turn + Silero VAD' if self.turn else 'silence timer (models load on the first call)'}"
             f"; filler sounds: {'on' if self.cfg.get('filler', True) else 'off'}",
         ]

@@ -1,6 +1,6 @@
 ---
 name: call-me
-description: Reach the user on Discord when they're away from the terminal. Ring their phone with a real voice call and hold a spoken conversation (local TTS and local Whisper), or DM them and wait for the reply. Use when the user asks to be called, phoned or messaged ("me liga", "call me when it's done", "me manda mensagem no discord"), wants a check-in while away, or said to reach them on Discord when a decision is needed.
+description: Reach the user on Discord when they're away from the terminal. Ring their phone with a real voice call and hold a spoken conversation (local TTS and speech recognition), or DM them and wait for the reply. Use when the user asks to be called, phoned or messaged ("me liga", "call me when it's done", "me manda mensagem no discord"), wants a check-in while away, or said to reach them on Discord when a decision is needed.
 ---
 
 # call-me
@@ -9,7 +9,7 @@ A selfbot on the user's **alt Discord account** calls and DMs their **main accou
 on this Mac:
 - the alt's login;
 - the voice, Reverb TTS on MLX;
-- speech-to-text, Whisper large-v3-turbo on MLX;
+- speech-to-text, Parakeet v3 on MLX (Whisper as fallback);
 - end-of-turn detection, Silero VAD plus Smart Turn.
 
 Nothing goes to any service except Discord itself. The first call of a daemon's life loads the
@@ -57,7 +57,7 @@ TEXT `-` reads stdin. Use a heredoc for text with quotes.
 5. If a call sits with no command for 10 minutes, it hangs up by itself and DMs a note.
 
 **Answer fast.** Measured on 2026-12-03:
-- Hearing the end of a turn and transcribing it takes about 1.1 s.
+- Hearing the end of a turn and transcribing it takes about 0.6 s, or about 1.2 s after a question.
 - The first spoken sentence takes about 0.2 s.
 - A plain reply turn takes Claude about 2 s.
 
@@ -65,7 +65,7 @@ Most of the extra delay users hear comes from Claude doing other things between 
 
 Speaking style. This is a phone call:
 - Spell names the way they're pronounced. The `pronounce` map in the config respells them automatically, so add to it when the user says a name sounded wrong.
-- Speak in the user's language. They speak **Brazilian Portuguese** on calls, and the config default is `lang: pt`. Pass `--lang en` to switch to English. After that the voice follows the language Whisper last heard from the user.
+- Speak in the user's language. They speak **Brazilian Portuguese** on calls, and the config default is `lang: pt`. Pass `--lang en` to switch to English. After that, the voice follows the language of the user's last clear sentence.
 - One to three short sentences per turn. No markdown, code, paths or URLs: they get read aloud badly or skipped. Send those with `callme send` and say "te mandei no Discord".
 - A short "hmm" plays automatically when the user's turn ends. Don't add your own filler words at the start of replies.
 - Other people near the user's phone can show up as `USER` lines. If a line doesn't fit the conversation, it's probably background, so don't act on it.
