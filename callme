@@ -1,0 +1,8 @@
+#!/bin/bash
+# Entry point for the call-me skill. Resolves symlinks so it works from ~/.claude/skills/call-me too.
+DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+if [ ! -x "$DIR/.venv/bin/python" ]; then
+  echo "call-me: no venv yet. Run: cd '$DIR' && uv sync --python 3.13" >&2
+  exit 1
+fi
+PYTHONPATH="$DIR/src" exec "$DIR/.venv/bin/python" -m callme "$@"

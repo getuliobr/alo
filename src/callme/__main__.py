@@ -1,0 +1,127 @@
+"""callme: reach the user on Discord (DMs and voice calls) through a selfbot on their alt account.
+
+Exit codes: 0 ok / got a reply, 1 error, 2 no answer or declined, 3 hung up / not in a call,
+4 silence (no reply within the wait).
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+
+# Leave headroom under Claude Code's 10-minute Bash limit.
+MAX_WAIT = 570
+
+
+def _text(value: str | None) -> str | None:
+    if value == "-":
+        return sys.stdin.read().strip()
+    return value
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="callme", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--debug", action="store_true", help="verbose library logging (setup/test-call)")
+    sub = p.add_subparsers(dest="cmd", required=True, metavar="command")
+
+    s = sub.add_parser("setup", help="save the alt's token (hidden prompt, or from the clipboard) and pick your main account")
+    s.add_argument("--user", help="your main account's username or id, if the alt has several friends")
+
+    t = sub.add_parser("test-call", help="standalone check: ring, talk, record a reply, play it back, hang up")
+    t.add_argument("--ring", type=float, default=45)
+    t.add_argument("--lang", choices=["en", "pt"], default="en")
+    t.add_argument("--diag", action="store_true", help="log every received packet and the DAVE state to ~/.cache/call-me")
+
+    c = sub.add_parser("call", help="ring the user, say TEXT when they answer, return what they say back")
+    c.add_argument("text", help="opening line ('-' reads stdin)")
+    c.add_argument("--ring", type=float, default=45, help="seconds to ring (default 45)")
+    c.add_argument("--wait", type=float, default=60, help="seconds to wait for their reply (default 60)")
+    c.add_argument("--lang", help="voice language: en or pt (default: the language the user last spoke)")
+    c.add_argument("--to", help="call another friend of the alt (username, display name or id) instead of the user")
+
+    sy = sub.add_parser("say", help="in the active call: say TEXT, then return the user's reply")
+    sy.add_argument("text", help="what to say ('-' reads stdin)")
+    sy.add_argument("--wait", type=float, default=60, help="seconds to wait for a reply (default 60)")
+    sy.add_argument("--no-listen", action="store_true", help="return as soon as it's said (e.g. 'one moment, checking')")
+    sy.add_argument("--lang")
+
+    li = sub.add_parser("listen", help="in the active call: return what the user says next (or already said)")
+    li.add_argument("--wait", type=float, default=60)
+
+    h = sub.add_parser("hangup", help="say an optional goodbye and leave the call")
+    h.add_argument("text", nargs="?", help="goodbye line")
+    h.add_argument("--lang")
+
+    se = sub.add_parser("send", help="send a DM to the user")
+    se.add_argument("text", help="message ('-' reads stdin)")
+    se.add_argument("--file", action="append", default=[], help="attach a file (repeatable)")
+
+    a = sub.add_parser("ask", help="send a DM and wait for the user's reply")
+    a.add_argument("text", help="message ('-' reads stdin)")
+    a.add_argument("--timeout", type=float, default=540, help=f"seconds to wait (default 540, max {MAX_WAIT})")
+    a.add_argument("--file", action="append", default=[])
+
+    w = sub.add_parser("wait", help="wait for the user's next DM (returns unread ones right away)")
+    w.add_argument("--timeout", type=float, default=540)
+
+    sub.add_parser("inbox", help="print unread DMs from the user without waiting")
+    sub.add_parser("events", help="stream the user's DMs and incoming calls, one line each (for Claude Code's Monitor)")
+    sub.add_parser("status", help="daemon and call state")
+    sub.add_parser("stop", help="stop the background daemon (hangs up any call)")
+    sub.add_parser("daemon", help=argparse.SUPPRESS)
+
+    args = p.parse_args(argv)
+    cmd = args.cmd
+
+    if cmd == "setup":
+        from .setup_account import run
+
+        run(args.user, args.debug)
+        return 0
+    if cmd == "test-call":
+        from .test_call import run
+
+        return run(args.ring, args.lang, args.debug, args.diag)
+    if cmd == "daemon":
+        from .daemon import run
+
+        return run()
+
+    from . import client
+
+    if cmd == "stop":
+        return client.stop()
+    if cmd == "status":
+        return client.request({"cmd": "status"}, 15)
+    if cmd == "inbox":
+        return client.request({"cmd": "inbox"}, 15)
+    if cmd == "events":
+        return client.events()
+    if cmd == "send":
+        return client.request({"cmd": "send", "text": _text(args.text), "files": args.file}, 60)
+    if cmd == "ask":
+        timeout = min(args.timeout, MAX_WAIT)
+        req = {"cmd": "ask", "text": _text(args.text), "timeout": timeout, "files": args.file}
+        return client.request(req, timeout + 90)
+    if cmd == "wait":
+        timeout = min(args.timeout, MAX_WAIT)
+        return client.request({"cmd": "wait", "timeout": timeout}, timeout + 90)
+
+    if cmd == "call":
+        wait = min(args.wait, MAX_WAIT - args.ring)
+        req = {"cmd": "call", "text": _text(args.text), "ring": args.ring, "wait": wait, "lang": args.lang, "to": args.to}
+        return client.request(req, args.ring + wait + 120)
+    if cmd == "say":
+        wait = min(args.wait, MAX_WAIT)
+        req = {"cmd": "say", "text": _text(args.text), "wait": wait, "listen": not args.no_listen, "lang": args.lang}
+        return client.request(req, wait + 120)
+    if cmd == "listen":
+        wait = min(args.wait, MAX_WAIT)
+        return client.request({"cmd": "listen", "wait": wait}, wait + 60)
+    if cmd == "hangup":
+        return client.request({"cmd": "hangup", "text": args.text, "lang": args.lang}, 120)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

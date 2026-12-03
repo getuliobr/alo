@@ -1,0 +1,24 @@
+[project]
+name = "call-me"
+version = "0.2.0"
+description = "Claude Code skill: reach the user on Discord (DMs and voice calls) through a selfbot on their alt account"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "discord.py-self[voice] @ git+https://github.com/dolfies/discord.py-self",
+    "discord-native-voice>=0.1.1",
+    # davey 0.2 needs prepare_transition/execute_transition after an MLS welcome, which
+    # discord.py-self doesn't call yet; with 0.2 the DAVE session never becomes ready.
+    "davey>=0.1.6,<0.2",
+]
+
+[project.optional-dependencies]
+stt = ["mlx-whisper", "numpy"]
+
+[tool.uv]
+package = false
+override-dependencies = [
+    "discord.py-self[voice] @ git+https://github.com/dolfies/discord.py-self",
+    # mlx-whisper only needs torch to convert PyTorch checkpoints; the cached model is already MLX.
+    "torch; sys_platform == 'never'",
+    "davey>=0.1.6,<0.2",
+]
