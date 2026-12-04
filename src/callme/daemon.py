@@ -127,6 +127,7 @@ class Daemon:
         c.event(self.on_ready)
         c.event(self.on_message)
         c.event(self.on_typing)
+        c.event(self.on_relationship_add)
 
     # -- persistence ---------------------------------------------------------------------------
 
@@ -154,6 +155,11 @@ class Daemon:
         self.server = await asyncio.start_unix_server(self._handle, path=str(SOCK))
         os.chmod(SOCK, 0o600)
         asyncio.create_task(self._ticker())
+        import discord
+
+        for rel in self.client.relationships:  # requests that came in while the daemon was down
+            if rel.type == discord.RelationshipType.incoming_request:
+                await self.on_relationship_add(rel)
         log.warning("ready as %s; reaching %s", self.client.user, self.user)
 
     async def _catch_up(self):
@@ -203,6 +209,23 @@ class Daemon:
             if msg.attachments:
                 text = (text + " " if text else "") + f"[{len(msg.attachments)} attachment(s), not downloaded]"
         await self._add_inbox(msg.id, text or "[empty message]", msg.created_at, who=f"CALLEE {name}")
+
+    async def on_relationship_add(self, rel):
+        """Someone sent the alt a friend request: tell Claude (once per person). Never accepted here."""
+        import discord
+
+        if rel.type != discord.RelationshipType.incoming_request:
+            return
+        seen = set(self._state.get("friend_requests_seen") or [])
+        if rel.user.id in seen:
+            return
+        self._state["friend_requests_seen"] = sorted(seen | {rel.user.id})
+        self._save_state()
+        u = rel.user
+        shown = getattr(u, "global_name", None) or u.name
+        now = dt.datetime.now(dt.timezone.utc)
+        text = f"[sent the alt a friend request ({shown}, @{u.name}); not accepted, only the user decides]"
+        await self._add_inbox(discord.utils.time_snowflake(now), text, now, who=f"FRIEND_REQUEST {u.name}")
 
     async def on_typing(self, channel, user, when):
         if self.dm is not None and channel.id == self.dm.id and user.id == self.uid:
