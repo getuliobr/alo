@@ -1170,5 +1170,184 @@ class MuteTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("muted: friend, other", out.splitlines())
 
 
+class FakePlayer:
+    """Stands in for music.Player: no ffmpeg, no audio."""
+
+    instances = []
+
+    def __init__(self, src, volume=0.5):
+        self.src, self.volume = src, volume
+        self.done = None
+        self.stopped = False
+        self.events = []
+        FakePlayer.instances.append(self)
+
+    @property
+    def playing(self):
+        return self.done is not None and not self.done.done()
+
+    async def start(self, vc):
+        self.done = asyncio.get_running_loop().create_future()
+
+    async def stop(self):
+        was = self.playing
+        self.stopped = True
+        self.events.append("music stopped")
+        if self.done is not None and not self.done.done():
+            self.done.set_result(None)
+        return was
+
+
+class PlayTest(unittest.IsolatedAsyncioTestCase):
+    """`alo play`: only into a live call, in the background, stopped by --stop, by Claude speaking and
+    by the call ending; never cut by the other person's speech."""
+
+    make_daemon = DaemonTest.make_daemon
+
+    async def asyncSetUp(self):
+        await DaemonTest.asyncSetUp(self)
+        FakePlayer.instances = []
+        self.src = D.music.Source("file:/music/song.mp3", "Song", 185.0)
+        self.resolve = mock.AsyncMock(return_value=self.src)
+        for name, value in {"Player": FakePlayer, "resolve": self.resolve}.items():
+            p = mock.patch.object(D.music, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        vc = mock.MagicMock()
+        vc.is_connected.return_value = True
+        vc.is_listening.return_value = False
+        vc.disconnect = mock.AsyncMock()
+        self.call = self.d.call = D.Call(self.d.dm, ME, vc, mock.MagicMock())
+
+    async def test_not_in_a_call(self):
+        self.d.call = None
+        out, code, _ = await self.d.cmd_play("/music/song.mp3")
+        self.assertTrue(out.startswith("NOT_IN_CALL"), out)
+        self.assertEqual(code, D.HUNG_UP)
+        self.resolve.assert_not_awaited()
+
+    async def test_play_runs_in_the_background(self):
+        out, code, commit = await self.d.cmd_play("/music/song.mp3", volume=0.3)
+        self.assertEqual((out, code, commit), ("PLAYING Song (3:05)", D.OK, None))
+        self.resolve.assert_awaited_once_with("/music/song.mp3")
+        [player] = FakePlayer.instances
+        self.assertIs(self.call.music, player)
+        self.assertEqual(player.volume, 0.3)
+        self.assertTrue(player.playing)
+
+    async def test_length_notes(self):
+        self.src.duration = 754
+        out, _, _ = await self.d.cmd_play("x")
+        self.assertEqual(out, "PLAYING Song (12:34; only the first 10:00 plays)")
+        self.src.duration = None
+        out, _, _ = await self.d.cmd_play("x")
+        self.assertEqual(out, "PLAYING Song")
+
+    async def test_stop(self):
+        await self.d.cmd_play("x")
+        self.assertEqual(await self.d.cmd_play(stop=True), ("STOPPED", D.OK, None))
+        self.assertIsNone(self.call.music)
+        self.assertEqual((await self.d.cmd_play(stop=True))[0], "NOT_PLAYING")
+        self.d.call = None
+        self.assertEqual((await self.d.cmd_play(stop=True))[0], "NOT_PLAYING")
+
+    async def test_a_new_track_replaces_the_old_one(self):
+        await self.d.cmd_play("a")
+        await self.d.cmd_play("b")
+        first, second = FakePlayer.instances
+        self.assertTrue(first.stopped)
+        self.assertIs(self.call.music, second)
+        await asyncio.sleep(0)  # the first track's late "finished" callback
+        self.assertIs(self.call.music, second)  # leaves the newer track alone
+
+    async def test_finished_track_clears_itself(self):
+        await self.d.cmd_play("x")
+        FakePlayer.instances[0].done.set_result(None)
+        await asyncio.sleep(0)
+        self.assertIsNone(self.call.music)
+
+    async def test_claude_speaking_stops_the_music_first(self):
+        await self.d.cmd_play("x")
+        player = FakePlayer.instances[0]
+
+        async def speak(vc, first, rest, interrupted=None):
+            player.events.append("voice played")
+            async for _ in rest:
+                pass
+            return False
+
+        with mock.patch.object(D, "play_stream", speak):
+            out, code, _ = await self.d.cmd_say("Pausa na música.", listen=False)
+        self.assertEqual((out, code), ("SAID", D.OK))
+        self.assertEqual(player.events, ["music stopped", "voice played"])
+        self.assertIsNone(self.call.music)
+
+    async def test_hangup_and_the_call_ending_stop_the_music(self):
+        await self.d.cmd_play("x")
+        await self.d.cmd_hangup()
+        self.assertTrue(FakePlayer.instances[0].stopped)
+        call = self.d.call = D.Call(self.d.dm, ME, self.call.vc, mock.MagicMock())
+        await self.d.cmd_play("y")
+        await self.d._end_call(call, "dropped")
+        self.assertTrue(FakePlayer.instances[1].stopped)
+
+    async def test_the_call_still_ends_if_stopping_the_music_fails(self):
+        await self.d.cmd_play("x")
+        FakePlayer.instances[0].stop = mock.AsyncMock(side_effect=RuntimeError("ffmpeg stuck"))
+        await self.d._end_call(self.call, "dropped")
+        self.assertEqual(self.call.ended, "dropped")
+        self.call.vc.disconnect.assert_awaited()
+
+    async def test_their_speech_doesnt_stop_the_music(self):
+        await self.d.cmd_play("x")
+        self.call.listener.barging_in.return_value = True  # they're talking over it
+        self.call.listener.drain.return_value = []
+        with mock.patch.object(D, "user_in_call", return_value=True):
+            await self.d._tick()
+        self.assertTrue(FakePlayer.instances[0].playing)
+
+    async def test_music_keeps_an_idle_call_up(self):
+        await self.d.cmd_play("x")
+        self.call.last_activity = time.monotonic() - D.CALL_IDLE_HANGUP - 1
+        self.call.listener.drain.return_value = []
+        with mock.patch.object(D, "user_in_call", return_value=True):
+            await self.d._tick()
+        self.assertIsNone(self.call.ended)
+
+    async def test_bad_requests(self):
+        for kw, expected in [
+            (dict(source="x", volume=0), "--volume goes from 0 to 1"),
+            (dict(source="x", volume=1.5), "--volume goes from 0 to 1"),
+            (dict(), "give a file"),
+        ]:
+            out, code, _ = await self.d.cmd_play(**kw)
+            self.assertIn(expected, out)
+            self.assertEqual(code, D.ERROR)
+        self.resolve.side_effect = RuntimeError("yt-dlp couldn't get audio from that page: nope")
+        out, code, _ = await self.d.cmd_play("https://video.example.com/x")
+        self.assertEqual((out, code), ("ERROR: yt-dlp couldn't get audio from that page: nope", D.ERROR))
+        self.assertEqual(FakePlayer.instances, [])
+
+    async def test_call_ending_while_resolving(self):
+        async def slow(source):
+            self.call.ended = "hung_up"
+            return self.src
+
+        self.resolve.side_effect = slow
+        out, code, _ = await self.d.cmd_play("https://video.example.com/x")
+        self.assertEqual((out, code), ("NOT_IN_CALL (the call ended)", D.HUNG_UP))
+        self.assertEqual(FakePlayer.instances, [])
+
+    async def test_status_shows_the_track(self):
+        self.d.client = mock.MagicMock(user="alt")  # status reads the logged-in user
+        self.d.call.listener.stats.return_value = ""
+        self.d.call.dm = SimpleNamespace(recipient="me")
+        out, _, _ = await self.d.cmd_status()
+        self.assertNotIn("playing:", out)
+        await self.d.cmd_play("x")
+        out, _, _ = await self.d.cmd_status()
+        self.assertIn("playing: Song", out.splitlines())
+
+
 if __name__ == "__main__":
     unittest.main()

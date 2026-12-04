@@ -22,7 +22,7 @@ import traceback
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import mlx_worker, voicemsg
+from . import mlx_worker, music, voicemsg
 from .common import STATE_DIR, load_opus, require_config, voice_for
 from .stt import Transcriber, guess_lang
 from .tts import Speaker
@@ -115,6 +115,7 @@ class Call:
         self.first_audio: float | None = None  # when the latest line's first sentence was ready
         self.speak_seq = 0  # bumped each time Claude starts a line
         self.interrupted = False  # the last line was cut off because the other person talked
+        self.music: music.Player | None = None  # `alo play`: a track playing under the call
 
 
 class Daemon:
@@ -552,7 +553,8 @@ class Daemon:
                     await self._end_call(call, "hung_up")
             else:
                 call.left_since = None
-            if call.ended is None and self.active_requests == 0 and now - call.last_activity > CALL_IDLE_HANGUP:
+            playing = call.music is not None and call.music.playing  # bounded by music.WALL_LIMIT
+            if call.ended is None and self.active_requests == 0 and not playing and now - call.last_activity > CALL_IDLE_HANGUP:
                 await self._end_call(call, "idle")
                 try:
                     await call.dm.send("(Claude hung up: the call was idle for 10 minutes.)")
@@ -661,6 +663,10 @@ class Daemon:
         if call.ended:
             return
         call.ended = reason
+        try:
+            await self._stop_music(call)
+        except Exception:
+            log.exception("stopping the music")  # never keep the alt on the line over it
         try:
             if call.vc.is_listening():
                 call.vc.stop_listening()
@@ -1275,6 +1281,7 @@ class Daemon:
         call.last_activity = time.monotonic()
         call.speak_seq += 1
         call.interrupted = False
+        await self._stop_music(call)  # Claude's voice takes over from any music
         first = await mlx_worker.run(self.speaker.sentence, pieces[0], self._piece_lang(pieces[0], lang))
         call.first_audio = time.monotonic()
 
@@ -1541,6 +1548,58 @@ class Daemon:
                 self.call_lock.release()
         return "\n".join(filter(None, [heard, note, "HUNG_UP"])), OK, self._commit_heard(call, n)
 
+    async def _stop_music(self, call: Call | None) -> bool:
+        """Stop the call's music, if any. True if it was playing."""
+        player = call.music if call is not None else None
+        if player is None:
+            return False
+        call.music = None
+        return await player.stop()
+
+    async def cmd_play(self, source: str | None = None, volume: float = music.DEFAULT_VOLUME, stop: bool = False):
+        """Play a file, media URL or page (via yt-dlp) into the live call, in the background.
+        Not under call_lock: a `say`/`listen` holds it while waiting for a reply."""
+        call = self._live_call()
+        if stop:
+            return ("STOPPED" if await self._stop_music(call) else "NOT_PLAYING"), OK, None
+        if not source:
+            return "ERROR: give a file, a media URL or a page URL (or --stop)", ERROR, None
+        if not 0 < volume <= 1:
+            return f"ERROR: --volume goes from 0 to 1 (got {volume})", ERROR, None
+        if call is None:
+            return "NOT_IN_CALL (music plays only into a live call)", HUNG_UP, None
+        try:
+            src = await music.resolve(source)
+        except (LookupError, RuntimeError) as e:
+            return f"ERROR: {e}", ERROR, None
+        if self._live_call() is not call:  # resolving a page can take a few seconds
+            return "NOT_IN_CALL (the call ended)", HUNG_UP, None
+        await self._stop_music(call)
+        player = music.Player(src, volume)
+        try:
+            await player.start(call.vc)
+        except Exception as e:
+            log.exception("play failed")
+            return f"ERROR: couldn't play it: {e}", ERROR, None
+        if call.ended:  # ended while ffmpeg was starting
+            await player.stop()
+            return "NOT_IN_CALL (the call ended)", HUNG_UP, None
+        call.music = player
+        call.last_activity = time.monotonic()
+
+        def finished(_):  # a newer track may have replaced this one by now: leave that alone
+            if call.music is player:
+                call.music = None
+            call.last_activity = time.monotonic()
+
+        player.done.add_done_callback(finished)
+        length = ""
+        if src.duration:
+            length = f" ({music.fmt_duration(src.duration)})"
+            if src.duration > music.MAX_SECONDS:
+                length = f" ({music.fmt_duration(src.duration)}; only the first {music.fmt_duration(music.MAX_SECONDS)} plays)"
+        return f"PLAYING {src.title}{length}", OK, None
+
     # -- misc ------------------------------------------------------------------------------------
 
     async def cmd_status(self):
@@ -1555,6 +1614,8 @@ class Daemon:
             f"end-of-turn: {'Smart Turn + Silero VAD' if self.turn else 'silence timer (models load on the first call)'}"
             f"; filler sounds: {'on' if self.cfg.get('filler', True) else 'off'}",
         ]
+        if call and call.music is not None and call.music.playing:
+            lines.append(f"playing: {call.music.src.title}")
         if call:
             lines.append(
                 f"in a call with {call.dm.recipient} for {int(time.monotonic() - call.started)}s; unread lines: {len(call.heard) - call.consumed}; "

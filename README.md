@@ -28,7 +28,8 @@ Everything is local:
 
 ## Setup
 
-1. Install the requirements: `brew install opus ffmpeg uv`.
+1. Install the requirements: `brew install opus ffmpeg uv`. Add `yt-dlp` if you want `alo play` to take
+   YouTube and other page links.
 2. Create the environment: `cd ~/Documents/alo && uv sync --python 3.13 --extra stt --extra fast`.
    It takes about 860 MB. Torch is excluded on purpose.
 3. Download the models (about 3.3 GB), once:

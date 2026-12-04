@@ -112,5 +112,32 @@ class MuteCliTest(unittest.TestCase):
             self.assertEqual(self.request.call_args[0][0], {"cmd": cmd, "name": "somefriend"})
 
 
+class PlayCliTest(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(client, "request", return_value=0)  # never reach the real daemon
+        self.request = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_file_path_goes_absolute(self):
+        cli.main(["play", "music/song.mp3", "--volume", "0.3"])
+        req = self.request.call_args[0][0]
+        self.assertEqual(req, {"cmd": "play", "source": os.path.abspath("music/song.mp3"), "volume": 0.3})
+
+    def test_url_is_kept_and_default_volume(self):
+        cli.main(["play", "https://video.example.com/watch?v=abc"])
+        self.assertEqual(
+            self.request.call_args[0][0], {"cmd": "play", "source": "https://video.example.com/watch?v=abc", "volume": 0.5}
+        )
+
+    def test_stop(self):
+        cli.main(["play", "--stop"])
+        self.assertEqual(self.request.call_args[0][0], {"cmd": "play", "stop": True})
+
+    def test_needs_a_source(self):
+        with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+            cli.main(["play"])
+        self.request.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

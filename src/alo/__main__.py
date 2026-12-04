@@ -90,6 +90,11 @@ def main(argv: list[str] | None = None) -> int:
     fr = sub.add_parser("friend", help="send a friend request from the alt (only when the user asked)")
     fr.add_argument("name", help="their Discord username")
 
+    pl = sub.add_parser("play", help="in the active call: play a file, media URL or page (YouTube...) in the background")
+    pl.add_argument("source", nargs="?", help="a local audio/video file, a direct media URL, or a page URL (via yt-dlp)")
+    pl.add_argument("--volume", type=float, default=0.5, help="0 to 1 (default 0.5, under the voice)")
+    pl.add_argument("--stop", action="store_true", help="stop the music")
+
     mu = sub.add_parser("mute", help="stop a friend's messages from reaching Claude (nothing changes on Discord)")
     mu.add_argument("name", help="username, display name or id")
     um = sub.add_parser("unmute", help="let a muted friend's messages through again")
@@ -163,6 +168,15 @@ def main(argv: list[str] | None = None) -> int:
         return client.request({"cmd": "accept", "name": args.name}, 60)
     if cmd == "friend":
         return client.request({"cmd": "friend", "name": args.name}, 60)
+    if cmd == "play":
+        if args.stop:
+            return client.request({"cmd": "play", "stop": True}, 30)
+        if not args.source:
+            p.error("play needs a file or URL, or --stop")
+        source = args.source
+        if not source.lower().startswith(("http://", "https://")):
+            source = os.path.abspath(os.path.expanduser(source))  # the daemon runs in another directory
+        return client.request({"cmd": "play", "source": source, "volume": args.volume}, 150)
     if cmd in ("mute", "unmute"):
         return client.request({"cmd": cmd, "name": args.name}, 30)
     if cmd == "avatar":

@@ -128,11 +128,17 @@ class StreamPCM:
 
     def feed(self, data: bytes) -> None:
         with self._lock:
-            self._buf += data
+            if not self._done:  # nothing more once finished or cut
+                self._buf += data
 
     def finish(self) -> None:
         with self._lock:
             self._done = True
+
+    def buffered(self) -> int:
+        """Bytes fed but not played yet."""
+        with self._lock:
+            return len(self._buf)
 
     def cut(self) -> None:
         """Stop now: drop whatever hasn't played yet."""
