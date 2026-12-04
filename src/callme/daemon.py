@@ -206,6 +206,9 @@ class Daemon:
                 text = f'[is calling the alt on Discord right now. `callme call "..." --to {name}` joins the call]'
         else:
             text = msg.content or ""
+            reply = await self._reply_context(msg)
+            if reply:
+                text = f"{reply} {text}".strip()
             if msg.attachments:
                 text = (text + " " if text else "") + f"[{len(msg.attachments)} attachment(s), not downloaded]"
         await self._add_inbox(msg.id, text or "[empty message]", msg.created_at, who=f"CALLEE {name}")
@@ -226,6 +229,30 @@ class Daemon:
         now = dt.datetime.now(dt.timezone.utc)
         text = f"[sent the alt a friend request ({shown}, @{u.name}); not accepted, only the user decides]"
         await self._add_inbox(discord.utils.time_snowflake(now), text, now, who=f"FRIEND_REQUEST {u.name}")
+
+    async def _reply_context(self, msg) -> str:
+        """'[replying to Claude: "..."]' when the message is a Discord reply, else ''."""
+        import discord
+
+        ref = getattr(msg, "reference", None)
+        if ref is None or ref.message_id is None:
+            return ""
+        orig = ref.resolved if isinstance(ref.resolved, discord.Message) else None
+        if orig is None:
+            try:
+                orig = await msg.channel.fetch_message(ref.message_id)
+            except Exception:
+                return "[replying to a message that's no longer available]"
+        if orig.author.id == self.client.user.id:
+            whose = "Claude"
+        elif orig.author.id == msg.author.id:
+            whose = "their own message"
+        else:
+            whose = orig.author.name
+        body = " ".join((orig.content or "").split()) or (f"[{len(orig.attachments)} attachment(s)]" if orig.attachments else "[no text]")
+        if len(body) > 120:
+            body = body[:117] + "..."
+        return f'[replying to {whose}: "{body}"]'
 
     async def on_typing(self, channel, user, when):
         if self.dm is not None and channel.id == self.dm.id and user.id == self.uid:
@@ -254,7 +281,8 @@ class Daemon:
                 text = '[is calling you on Discord right now. `callme call "..."` joins the call]'
             await self._add_inbox(msg.id, text, msg.created_at)
             return
-        parts = [msg.content] if msg.content else []
+        reply = await self._reply_context(msg)
+        parts = ([reply] if reply else []) + ([msg.content] if msg.content else [])
         for att in msg.attachments:
             ATTACH_DIR.mkdir(parents=True, exist_ok=True)
             path = ATTACH_DIR / f"{msg.id}_{Path(att.filename).name}"
