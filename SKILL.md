@@ -87,6 +87,10 @@ If `call` returns `NO_ANSWER`/`DECLINED`, fall back to text: `callme ask "…"`.
 - `ask` / `wait` block for at most 570 s, under the 10-minute Bash limit. To wait longer, loop `callme wait`, or run it with `run_in_background` and carry on.
 - Voice messages the user sends are transcribed: `USER (17:28): [voice message] …`. Other attachments are saved under `~/.cache/call-me/attachments/`, and the path is printed so you can read the file.
 - If the user rings the alt, `wait`/`inbox` shows `[is calling you on Discord…]`. Join with `callme call "Oi!"`.
+- Each message line carries a short id: `USER (21:46) #4821: …`.
+- When the user uses Discord's reply on a message, the line starts with `[replying to Claude: "…"]`. That tells you which of your messages they're answering.
+- To answer a specific message, add `--reply 4821` to `send` or `ask`. `--reply last` answers their most recent message. Use this when you're handling several topics at once, so each answer sits under the right message.
+- If someone sends the alt a friend request, a `FRIEND_REQUEST <name>` line shows up. Never accept one yourself: tell the user and let them decide.
 
 ## Calling other people
 

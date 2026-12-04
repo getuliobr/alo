@@ -514,9 +514,15 @@ class Daemon:
 
     # -- DM commands -----------------------------------------------------------------------------
 
-    async def _send(self, text: str, files: list[str] | None = None, dm=None):
+    async def _send(self, text: str, files: list[str] | None = None, dm=None, reply: str | None = None):
         import discord
 
+        dm = dm or self.dm
+        ref = None
+        if reply:
+            ref = discord.MessageReference(
+                message_id=await self._resolve_reply(dm, reply), channel_id=dm.id, fail_if_not_exists=False
+            )
         chunks = [text[i : i + DM_CHUNK] for i in range(0, len(text), DM_CHUNK)] or [""]
         sent = None
         for i, chunk in enumerate(chunks):
@@ -524,15 +530,30 @@ class Daemon:
             dfiles = [discord.File(f) for f in (files or [])] if last else None
             if not chunk and not dfiles:
                 continue
-            sent = await (dm or self.dm).send(chunk or None, files=dfiles or None)
+            sent = await dm.send(chunk or None, files=dfiles or None, reference=ref if sent is None else None)
         return sent
+
+    async def _resolve_reply(self, dm, reply: str) -> int:
+        """Message id for --reply: a full id, its last digits as shown after '#' in events/inbox, or
+        'last' (the other person's most recent message in this DM)."""
+        ref = str(reply).strip().lstrip("#")
+        if ref.isdigit() and len(ref) >= 15:
+            return int(ref)
+        if ref != "last" and not ref.isdigit():
+            raise LookupError(f"--reply takes a message's #id or 'last', not {reply!r}")
+        async for m in dm.history(limit=100):
+            if ref == "last" and m.author.id != self.client.user.id:
+                return m.id
+            if ref != "last" and str(m.id).endswith(ref):
+                return m.id
+        raise LookupError(f"no recent message in this DM matches --reply {reply!r}")
 
     def _format_msgs(self, msgs: list[dict], before_id: int | None = None) -> str:
         lines = []
         for m in msgs:
             tag = " (sent before your message)" if before_id and m["id"] < before_id else ""
             text = " ⏎ ".join(m["text"].splitlines())
-            lines.append(f"{m.get('who', 'USER')} ({m['at']}){tag}: {text}")
+            lines.append(f"{m.get('who', 'USER')} ({m['at']}) #{str(m['id'])[-4:]}{tag}: {text}")
         return "\n".join(lines)
 
     def _commit_msgs(self, msgs: list[dict]):
@@ -638,12 +659,12 @@ class Daemon:
             except Exception:
                 pass
 
-    async def cmd_send(self, text: str, files: list[str] | None = None, to: str | None = None):
+    async def cmd_send(self, text: str, files: list[str] | None = None, to: str | None = None, reply: str | None = None):
         try:
             user, dm = await self._target(to)
+            await self._send(text, files, dm, reply)
         except LookupError as e:
             return f"ERROR: {e}", ERROR, None
-        await self._send(text, files, dm)
         return "SENT" + (f" to {user.name}" if to else ""), OK, None
 
     async def cmd_inbox(self):
@@ -658,7 +679,7 @@ class Daemon:
             return f"NO_REPLY (waited {timeout:.0f}s)", SILENCE, None
         return self._format_msgs(msgs), OK, self._commit_msgs(msgs)
 
-    async def _ask_other(self, text: str, timeout: float, files: list[str] | None, to: str):
+    async def _ask_other(self, text: str, timeout: float, files: list[str] | None, to: str, reply: str | None = None):
         """DM another friend and wait for their reply. Only their messages after ours are read."""
         try:
             user, dm = await self._target(to)
@@ -666,7 +687,7 @@ class Daemon:
             return f"ERROR: {e}", ERROR, None
         if user.id in self.asking:
             return f"ERROR: an `ask --to` is already waiting for {user.name}'s reply", ERROR, None
-        sent = await self._send(text, files, dm)
+        sent = await self._send(text, files, dm, reply)
 
         def theirs(m):
             return m.channel.id == dm.id and m.author.id == user.id and (not sent or m.id > sent.id) and self._ask_reply(m)
@@ -700,7 +721,7 @@ class Daemon:
             body = " ⏎ ".join((m.content or "").splitlines())
             if m.attachments:
                 body = (body + " " if body else "") + f"[{len(m.attachments)} attachment(s)]"
-            lines.append(f"CALLEE {user.name} ({_hhmm(m.created_at)}): {body}")
+            lines.append(f"CALLEE {user.name} ({_hhmm(m.created_at)}) #{str(m.id)[-4:]}: {body}")
         return f"SENT to {user.name}\n" + "\n".join(lines), OK, self._commit_msgs(entries)
 
     def _ask_reply(self, msg) -> bool:
@@ -763,13 +784,18 @@ class Daemon:
             body = " ⏎ ".join((m.content or "").splitlines())
             if m.attachments:
                 body = (body + " " if body else "") + f"[{len(m.attachments)} attachment(s)]"
-            lines.append(f"CALLEE {user.name} ({_hhmm(m.created_at)}): {body}")
+            lines.append(f"CALLEE {user.name} ({_hhmm(m.created_at)}) #{str(m.id)[-4:]}: {body}")
         return "\n".join(lines), OK, None
 
-    async def cmd_ask(self, text: str, timeout: float = 540, files: list[str] | None = None, to: str | None = None):
+    async def cmd_ask(
+        self, text: str, timeout: float = 540, files: list[str] | None = None, to: str | None = None, reply: str | None = None
+    ):
         if to:
-            return await self._ask_other(text, timeout, files, to)
-        sent = await self._send(text, files)
+            return await self._ask_other(text, timeout, files, to, reply)
+        try:
+            sent = await self._send(text, files, reply=reply)
+        except LookupError as e:
+            return f"ERROR: {e}", ERROR, None
         msgs = await self._wait_msgs(timeout, after_id=sent.id if sent else 0)
         if not msgs:
             return f"SENT\nNO_REPLY (waited {timeout:.0f}s)", SILENCE, None
