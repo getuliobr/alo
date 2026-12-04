@@ -146,6 +146,7 @@ class Daemon:
         self.server: asyncio.base_events.Server | None = None
         self.stopping = asyncio.Event()
         self._ready_once = False
+        self._last_synthetic_id = 0
         self._state = self._load_state()
         self._delivered: set[int] = set(self._state.get("delivered") or [])
 
@@ -155,6 +156,7 @@ class Daemon:
         c.event(self.on_typing)
         c.event(self.on_relationship_add)
         c.event(self.on_relationship_update)
+        c.event(self.on_raw_reaction_add)
 
     # -- persistence ---------------------------------------------------------------------------
 
@@ -347,6 +349,63 @@ class Daemon:
         await self._add_inbox(
             discord.utils.time_snowflake(now), "[accepted the alt's friend request]", now, who=f"CALLEE {new.user.name}"
         )
+
+    def _synthetic_id(self) -> int:
+        """Inbox id for an event that isn't a message (a reaction): a snowflake for now, so it sorts
+        with real messages by time, bumped past the last one so two in the same millisecond both stay."""
+        import discord
+
+        sid = max(discord.utils.time_snowflake(dt.datetime.now(dt.timezone.utc)), self._last_synthetic_id + 1)
+        self._last_synthetic_id = sid
+        return sid
+
+    async def on_raw_reaction_add(self, payload):
+        """The user, or a contacted friend, reacted in their DM with the alt: queue it like a message
+        (USER / CALLEE <name>), so a 👍 on a question answers an `ask`. The raw event also covers
+        messages that aren't cached. The alt's own reactions, removals and other channels are ignored."""
+        me = self.client.user
+        if payload.guild_id is not None or (me is not None and payload.user_id == me.id):
+            return
+        if self.dm is not None and payload.channel_id == self.dm.id and payload.user_id == self.uid:
+            channel, who = self.dm, "USER"
+        elif payload.user_id in self._contacted():
+            channel = self.client.get_channel(payload.channel_id)
+            recipient = getattr(channel, "recipient", None)  # their 1:1 DM only, not a group DM
+            if recipient is None or recipient.id != payload.user_id:
+                return
+            who = f"CALLEE {recipient.name}"
+        else:
+            return
+        entry_id, now = self._synthetic_id(), dt.datetime.now(dt.timezone.utc)  # before any await: keeps order
+        msg = self.client._connection._get_message(payload.message_id)
+        if msg is None:
+            try:
+                msg = await channel.fetch_message(payload.message_id)
+            except Exception:
+                msg = None  # still worth reporting, just without the text
+        author = msg.author.id if msg is not None else payload.message_author_id
+        if me is not None and author == me.id:
+            whose = "your message"
+        elif author == payload.user_id:
+            whose = "their own message"
+        else:
+            whose = "a message"
+        emoji = payload.emoji.name if payload.emoji.is_unicode_emoji() else f":{payload.emoji.name}:"
+        text = f"[reacted {emoji} to {whose} #{str(payload.message_id)[-4:]}"
+        if msg is not None:
+            text += f': "{self._snippet(msg)}"'
+        await self._add_inbox(entry_id, text + "]", now, who=who)
+
+    @staticmethod
+    def _snippet(msg, limit: int = 80) -> str:
+        body = " ".join((msg.content or "").split())
+        if not body:
+            atts = list(msg.attachments or [])
+            if any(getattr(a, "is_voice_message", lambda: False)() for a in atts):
+                body = "[voice message]"
+            else:
+                body = f"[{len(atts)} attachment(s)]" if atts else "[no text]"
+        return body if len(body) <= limit else body[: limit - 3] + "..."
 
     async def _reply_context(self, msg) -> str:
         """'[replying to Claude: "..."]' when the message is a Discord reply, else ''."""
@@ -659,20 +718,20 @@ class Daemon:
             message_id=await self._resolve_reply(dm, reply), channel_id=dm.id, fail_if_not_exists=False
         )
 
-    async def _resolve_reply(self, dm, reply: str) -> int:
-        """Message id for --reply: a full id, its last digits as shown after '#' in events/inbox, or
-        'last' (the other person's most recent message in this DM)."""
+    async def _resolve_reply(self, dm, reply: str, flag: str = "--reply") -> int:
+        """Message id for --reply (and react): a full id, its last digits as shown after '#' in
+        events/inbox, or 'last' (the other person's most recent message in this DM)."""
         ref = str(reply).strip().lstrip("#")
         if ref.isdigit() and len(ref) >= 15:
             return int(ref)
         if ref != "last" and not ref.isdigit():
-            raise LookupError(f"--reply takes a message's #id or 'last', not {reply!r}")
+            raise LookupError(f"{flag} takes a message's #id or 'last', not {reply!r}")
         async for m in dm.history(limit=100):
             if ref == "last" and m.author.id != self.client.user.id:
                 return m.id
             if ref != "last" and str(m.id).endswith(ref):
                 return m.id
-        raise LookupError(f"no recent message in this DM matches --reply {reply!r}")
+        raise LookupError(f"no recent message in this DM matches {flag} {reply!r}")
 
     def _format_msgs(self, msgs: list[dict], before_id: int | None = None) -> str:
         lines = []
@@ -825,6 +884,30 @@ class Daemon:
             log.exception("voice message failed")
             return f"ERROR: voice message failed: {e}", ERROR, None
         return "SENT" + (f" to {user.name}" if to else ""), OK, None
+
+    async def cmd_react(self, message: str, emoji: str, to: str | None = None, remove: bool = False):
+        """React with a unicode emoji to a message in the user's DM (or a friend's, with `to`), found the
+        way --reply finds it. `remove` takes the alt's reaction off instead."""
+        import discord
+
+        emoji = (emoji or "").strip()
+        if not emoji or emoji.isascii() or any(c in emoji for c in "<>:") or any(c.isspace() for c in emoji):
+            return f"ERROR: {emoji!r} isn't a unicode emoji: give the emoji itself, e.g. 👍 (custom emoji aren't supported)", ERROR, None
+        try:
+            _, dm = await self._target(to)
+            msg = dm.get_partial_message(await self._resolve_reply(dm, message, "react"))
+        except LookupError as e:
+            return f"ERROR: {e}", ERROR, None
+        try:
+            if remove:
+                await msg.remove_reaction(emoji, self.client.user)
+            else:
+                await msg.add_reaction(emoji)
+        except discord.NotFound as e:
+            return f"ERROR: Discord says that message or emoji doesn't exist: {e}", ERROR, None
+        except discord.HTTPException as e:
+            return f"ERROR: Discord refused the reaction: {e}", ERROR, None
+        return ("REACTION_REMOVED" if remove else "REACTED"), OK, None
 
     async def cmd_inbox(self):
         msgs = list(self.inbox)

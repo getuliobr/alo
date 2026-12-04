@@ -87,6 +87,11 @@ def main(argv: list[str] | None = None) -> int:
 
     av = sub.add_parser("avatar", help="set the alt account's profile picture")
     av.add_argument("path", help="PNG or JPEG file")
+    rc = sub.add_parser("react", help="react with an emoji to a message")
+    rc.add_argument("message", help="the digits after '#' in an events/inbox line (e.g. 4821), a full message id, or 'last'")
+    rc.add_argument("emoji", help="a unicode emoji, e.g. 👍")
+    rc.add_argument("--to", help="react in a friend's DM instead of the user's")
+    rc.add_argument("--remove", action="store_true", help="take the alt's reaction off instead")
     rp = sub.add_parser("replies", help="a friend's messages sent after the alt's last message to them")
     rp.add_argument("--to", required=True, help="friend username, display name or id")
     sub.add_parser("events", help="stream the user's DMs and incoming calls, one line each (for Claude Code's Monitor)")
@@ -146,6 +151,13 @@ def main(argv: list[str] | None = None) -> int:
         return client.request({"cmd": "friend", "name": args.name}, 60)
     if cmd == "avatar":
         return client.request({"cmd": "avatar", "path": os.path.abspath(args.path)}, 60)
+    if cmd == "react":
+        req = {"cmd": "react", "message": args.message, "emoji": args.emoji}
+        if args.to:
+            req["to"] = args.to
+        if args.remove:
+            req["remove"] = True
+        return client.request(req, 60)
     if cmd == "replies":
         return client.request({"cmd": "replies", "to": args.to}, 60)
     if cmd == "wait":

@@ -547,5 +547,207 @@ class SendVoiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.posted, [])
 
 
+ALT = 3
+USER_MSG, ALT_MSG = 1_300_000_000_000_004_821, 1_300_000_000_000_007_777
+
+
+def reaction(user_id, channel_id, message_id=ALT_MSG, emoji="👍", guild_id=None, author=ALT):
+    return SimpleNamespace(
+        user_id=user_id, channel_id=channel_id, message_id=message_id, guild_id=guild_id,
+        emoji=discord.PartialEmoji(name=emoji), message_author_id=author, event_type="REACTION_ADD",
+    )
+
+
+def history(*msgs):
+    """dm.history(limit=...): the given messages, newest first."""
+    def h(limit=100, **kw):
+        async def gen():
+            for m in msgs[:limit]:
+                yield m
+        return gen()
+    return h
+
+
+class ReactionTest(unittest.IsolatedAsyncioTestCase):
+    """`alo react`, and the user's/friends' reactions arriving as inbox entries. No Discord."""
+
+    make_daemon = DaemonTest.make_daemon
+    add = DaemonTest.add
+
+    async def asyncSetUp(self):
+        await DaemonTest.asyncSetUp(self)
+        self.alt = SimpleNamespace(id=ALT, name="alt")
+        p = mock.patch.object(type(self.d.client), "user", new_callable=mock.PropertyMock, return_value=self.alt)
+        p.start()
+        self.addCleanup(p.stop)
+        self.cache = {}
+        self.d.client._connection._get_message = lambda mid: self.cache.get(mid)
+        self.partial = SimpleNamespace(add_reaction=mock.AsyncMock(), remove_reaction=mock.AsyncMock())
+        self.d.dm.get_partial_message = mock.Mock(return_value=self.partial)
+        self.d.dm.history = history(
+            dm_msg(ALT_MSG, self.alt, self.d.dm, "Posso fazer o deploy?"),
+            dm_msg(USER_MSG, self.me, self.d.dm, "oi"),
+        )
+        self.d.dm.fetch_message = mock.AsyncMock(side_effect=lambda mid: dm_msg(mid, self.alt, self.d.dm, "fetched text"))
+        self.friend = SimpleNamespace(id=FRIEND, name="friend")
+        self.fdm = SimpleNamespace(
+            id=50, recipient=self.friend,
+            fetch_message=mock.AsyncMock(side_effect=lambda mid: dm_msg(mid, self.alt, self.fdm, "Topa jantar?")),
+        )
+        self.d.client.get_channel = lambda cid: {50: self.fdm, 10: self.d.dm}.get(cid)
+
+    async def dispatch(self, *payloads):
+        for p in payloads:  # back to back, like the gateway can deliver them
+            self.d.client.dispatch("raw_reaction_add", p)
+        await asyncio.sleep(0.01)
+
+    # -- Claude reacts -------------------------------------------------------------------------
+
+    async def test_react_last_is_the_users_latest_message(self):
+        out, code, _ = await self.d.cmd_react("last", "👍")
+        self.assertEqual((out, code), ("REACTED", D.OK))
+        self.d.dm.get_partial_message.assert_called_once_with(USER_MSG)
+        self.partial.add_reaction.assert_awaited_once_with("👍")
+
+    async def test_react_by_short_and_full_id(self):
+        for ref in ("7777", "#7777", str(ALT_MSG)):
+            self.d.dm.get_partial_message.reset_mock()
+            out, _, _ = await self.d.cmd_react(ref, "❤️")
+            self.assertEqual(out, "REACTED")
+            self.d.dm.get_partial_message.assert_called_once_with(ALT_MSG)
+
+    async def test_react_remove(self):
+        out, _, _ = await self.d.cmd_react("4821", "👍", remove=True)
+        self.assertEqual(out, "REACTION_REMOVED")
+        self.partial.remove_reaction.assert_awaited_once_with("👍", self.alt)
+        self.partial.add_reaction.assert_not_awaited()
+
+    async def test_react_in_a_friends_dm(self):
+        self.fdm.history = history(dm_msg(99_000_000_000_000_001, self.friend, self.fdm, "hey"))
+        self.fdm.get_partial_message = mock.Mock(return_value=self.partial)
+        self.d._target = mock.AsyncMock(return_value=(self.friend, self.fdm))
+        out, _, _ = await self.d.cmd_react("last", "😂", to="friend")
+        self.assertEqual(out, "REACTED")
+        self.d._target.assert_awaited_once_with("friend")
+        self.fdm.get_partial_message.assert_called_once_with(99_000_000_000_000_001)
+
+    async def test_react_errors(self):
+        cases = [
+            (("1234", "👍"), "no recent message in this DM matches react"),
+            (("abc", "👍"), "react takes a message's #id or 'last'"),
+            (("last", "thumbsup"), "isn't a unicode emoji"),
+            (("last", ":+1:"), "isn't a unicode emoji"),
+            (("last", "<:blob:123456789012345678>"), "isn't a unicode emoji"),
+            (("last", "👍 ok"), "isn't a unicode emoji"),
+        ]
+        for args, expected in cases:
+            out, code, _ = await self.d.cmd_react(*args)
+            self.assertIn(expected, out)
+            self.assertEqual(code, D.ERROR)
+        with mock.patch.object(type(self.d.client), "friends", new_callable=mock.PropertyMock, return_value=[]):
+            out, code, _ = await self.d.cmd_react("last", "👍", to="nobody")
+        self.assertTrue(out.startswith("ERROR: no single friend"), out)
+        self.partial.add_reaction.assert_not_awaited()
+
+    async def test_react_discord_errors(self):
+        resp = SimpleNamespace(status=404, reason="Not Found")
+        self.partial.add_reaction.side_effect = discord.NotFound(resp, {"code": 10008, "message": "Unknown Message"})
+        out, code, _ = await self.d.cmd_react(str(ALT_MSG), "👍")
+        self.assertIn("doesn't exist", out)
+        self.assertEqual(code, D.ERROR)
+        resp = SimpleNamespace(status=400, reason="Bad Request")
+        self.partial.add_reaction.side_effect = discord.HTTPException(resp, {"code": 10014, "message": "Unknown Emoji"})
+        out, code, _ = await self.d.cmd_react(str(ALT_MSG), "👍")
+        self.assertIn("refused the reaction", out)
+        self.assertEqual(code, D.ERROR)
+
+    # -- reactions arriving --------------------------------------------------------------------
+
+    async def test_users_reaction_on_a_cached_message(self):
+        self.cache[ALT_MSG] = dm_msg(ALT_MSG, self.alt, self.d.dm, "Posso fazer o deploy agora?\nSó falta o ok.")
+        await self.dispatch(reaction(ME, 10))
+        [entry] = self.d.inbox
+        self.assertEqual(entry["who"], "USER")
+        self.assertEqual(entry["text"], '[reacted 👍 to your message #7777: "Posso fazer o deploy agora? Só falta o ok."]')
+        self.d.dm.fetch_message.assert_not_awaited()
+
+    async def test_users_reaction_on_their_own_uncached_message_is_fetched(self):
+        long = "x" * 200
+        self.d.dm.fetch_message = mock.AsyncMock(return_value=dm_msg(USER_MSG, self.me, self.d.dm, long))
+        await self.dispatch(reaction(ME, 10, message_id=USER_MSG, emoji="😂", author=ME))
+        [entry] = self.d.inbox
+        self.assertTrue(entry["text"].startswith("[reacted 😂 to their own message #4821: \"xxx"))
+        quoted = entry["text"].split(': "', 1)[1][: -len('"]')]
+        self.assertEqual(len(quoted), 80)
+        self.assertTrue(quoted.endswith("..."))
+        self.d.dm.fetch_message.assert_awaited_once_with(USER_MSG)
+
+    async def test_reaction_still_arrives_when_fetching_fails(self):
+        self.d.dm.fetch_message = mock.AsyncMock(side_effect=RuntimeError("network"))
+        await self.dispatch(reaction(ME, 10))
+        [entry] = self.d.inbox
+        self.assertEqual(entry["text"], "[reacted 👍 to your message #7777]")
+
+    async def test_voice_message_snippet(self):
+        voice = SimpleNamespace(is_voice_message=lambda: True)
+        self.cache[ALT_MSG] = dm_msg(ALT_MSG, self.alt, self.d.dm, attachments=[voice])
+        await self.dispatch(reaction(ME, 10))
+        self.assertIn('"[voice message]"', self.d.inbox[0]["text"])
+
+    async def test_contacted_friends_reaction_is_callee(self):
+        self.d._state["contacted"] = [FRIEND]
+        await self.dispatch(reaction(FRIEND, 50))
+        [entry] = self.d.inbox
+        self.assertEqual(entry["who"], "CALLEE friend")
+        self.assertEqual(entry["text"], '[reacted 👍 to your message #7777: "Topa jantar?"]')
+
+    async def test_ignored_reactions(self):
+        self.d._state["contacted"] = [FRIEND]
+        await self.dispatch(
+            reaction(99, 10),  # a stranger, in the user's DM
+            reaction(99, 60),  # a stranger, in their own DM
+            reaction(ALT, 10),  # the alt itself
+            reaction(ME, 77),  # the user, somewhere else
+            reaction(ME, 10, guild_id=5),  # the user, in a server
+            reaction(FRIEND, 10),  # a contacted friend, but not in their own DM
+        )
+        self.assertEqual(self.d.inbox, [])
+
+    async def test_ignores_contacted_friend_in_a_group_dm(self):
+        self.d._state["contacted"] = [FRIEND]
+        self.d.client.get_channel = lambda cid: SimpleNamespace(id=cid, recipients=[self.friend, self.me])
+        await self.dispatch(reaction(FRIEND, 60))
+        self.assertEqual(self.d.inbox, [])
+
+    async def test_two_reactions_on_one_message_are_two_entries(self):
+        await self.dispatch(reaction(ME, 10), reaction(ME, 10, emoji="❤️"))
+        self.assertEqual(len(self.d.inbox), 2)
+        self.assertEqual(len({m["id"] for m in self.d.inbox}), 2)
+        self.assertIn("👍", self.d.inbox[0]["text"])
+        self.assertIn("❤️", self.d.inbox[1]["text"])
+
+    async def test_reaction_ids_sort_after_earlier_messages(self):
+        await self.add(USER_MSG, "a message from before")
+        await self.dispatch(reaction(ME, 10))
+        self.assertEqual(self.d.inbox[0]["id"], USER_MSG)
+        self.assertGreater(self.d.inbox[1]["id"], USER_MSG)
+
+    async def test_a_reaction_answers_an_ask(self):
+        sent_id = discord.utils.time_snowflake(dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=5))
+        self.d._send = mock.AsyncMock(return_value=SimpleNamespace(id=sent_id))
+        self.cache[sent_id] = dm_msg(sent_id, self.alt, self.d.dm, "Posso fazer o deploy?")
+        task = asyncio.create_task(self.d.cmd_ask("Posso fazer o deploy?", timeout=3))
+        await asyncio.sleep(0.05)
+        await self.dispatch(reaction(ME, 10, message_id=sent_id))
+        self.d.last_message_at = 0  # skip the 3 s "still typing" grace
+        out, code, commit = await asyncio.wait_for(task, 2)
+        self.assertEqual(code, D.OK)
+        self.assertIn('USER (', out)
+        self.assertIn('[reacted 👍 to your message', out)
+        self.assertNotIn("sent before your message", out)
+        commit()
+        self.assertEqual(self.d.inbox, [])
+
+
 if __name__ == "__main__":
     unittest.main()

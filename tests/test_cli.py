@@ -57,5 +57,23 @@ class SendVoiceFlagTest(unittest.TestCase):
         self.assertEqual(timeout, 60)
 
 
+class ReactTest(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(client, "request", return_value=0)  # never reach the real daemon
+        self.request = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_react(self):
+        cli.main(["react", "4821", "👍"])
+        self.assertEqual(self.request.call_args[0][0], {"cmd": "react", "message": "4821", "emoji": "👍"})
+
+    def test_react_to_friend_and_remove(self):
+        cli.main(["react", "last", "👍", "--to", "friend", "--remove"])
+        self.assertEqual(
+            self.request.call_args[0][0],
+            {"cmd": "react", "message": "last", "emoji": "👍", "to": "friend", "remove": True},
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
