@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import random
+import re
 import signal
 import time
 import traceback
@@ -34,6 +35,10 @@ LOG = STATE_DIR / "daemon.log"
 STATE_FILE = STATE_DIR / "state.json"
 TIMINGS = STATE_DIR / "timings.jsonl"  # per-turn latency breakdown, to see where call delay comes from
 ATTACH_DIR = STATE_DIR / "attachments"
+IMAGE_DIR = ATTACH_DIR / "images"  # friends' images and GIF previews: saved only to be looked at
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+IMAGE_MAX_BYTES = 10 * 2**20
+GIF_LINK = re.compile(r"https?://(?:www\.)?(?:tenor\.com|giphy\.com|media\.giphy\.com)/\S+")
 
 IDLE_EXIT = 2 * 3600  # daemon exits after this long with no requests and no call
 CALL_IDLE_HANGUP = 10 * 60  # hang up if Claude sends no call command for this long
@@ -209,9 +214,80 @@ class Daemon:
             reply = await self._reply_context(msg)
             if reply:
                 text = f"{reply} {text}".strip()
-            if msg.attachments:
-                text = (text + " " if text else "") + f"[{len(msg.attachments)} attachment(s), not downloaded]"
+            # A friend's files are untrusted: only images are saved (to be looked at), nothing else.
+            notes = [await self._save_image(att, msg.id) for att in msg.attachments]
+            notes += await self._gif_previews(msg)
+            text = " ".join([text] + notes).strip()
         await self._add_inbox(msg.id, text or "[empty message]", msg.created_at, who=f"CALLEE {name}")
+
+    async def _save_image(self, att, msg_id: int) -> str:
+        """Save an image attachment for viewing; anything else is only named, never downloaded."""
+        ext = Path(att.filename).suffix.lower()
+        if not ((att.content_type or "").startswith("image/") and ext in IMAGE_EXTS):
+            return f"[attachment {att.filename} ({att.content_type or 'unknown type'}), not downloaded: not an image]"
+        if (att.size or 0) > IMAGE_MAX_BYTES:
+            return f"[image {att.filename}, not downloaded: over {IMAGE_MAX_BYTES // 2**20} MB]"
+        path = IMAGE_DIR / f"{msg_id}_{att.id}{ext}"
+        try:
+            IMAGE_DIR.mkdir(parents=True, exist_ok=True)
+            await att.save(path)
+        except Exception as e:
+            return f"[image {att.filename}: download failed: {e}]"
+        return await self._checked_image(path)
+
+    async def _checked_image(self, path: Path) -> str:
+        """Keep the file only if its bytes really are an image; GIF/WebP also get a PNG first frame."""
+        head = path.read_bytes()[:12]
+        if not (head.startswith(b"\x89PNG") or head.startswith(b"\xff\xd8") or head.startswith(b"GIF8")
+                or (head[:4] == b"RIFF" and head[8:12] == b"WEBP")):
+            path.unlink(missing_ok=True)
+            return "[file claimed to be an image but isn't; discarded]"
+        if head.startswith(b"GIF8") or head[:4] == b"RIFF":
+            png = path.with_suffix(".png")
+            proc = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-v", "error", "-y", "-i", str(path), "-frames:v", "1", str(png),
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            )
+            if await proc.wait() == 0 and png.exists():
+                return f"[image (first frame) saved to {png}]"
+        return f"[image saved to {path}]"
+
+    async def _gif_previews(self, msg) -> list[str]:
+        """Tenor/Giphy links: save the preview image Discord makes for them."""
+        if not GIF_LINK.search(msg.content or ""):
+            return []
+        embeds = msg.embeds
+        if not embeds:
+            await asyncio.sleep(2)  # Discord adds link embeds a moment after the message
+            try:
+                embeds = (await msg.channel.fetch_message(msg.id)).embeds
+            except Exception:
+                embeds = []
+        import aiohttp
+
+        notes = []
+        for i, emb in enumerate(embeds):
+            url = (emb.thumbnail and emb.thumbnail.proxy_url) or (emb.thumbnail and emb.thumbnail.url) \
+                or (emb.image and emb.image.proxy_url) or (emb.image and emb.image.url)
+            if not url:
+                continue
+            try:
+                async with aiohttp.ClientSession() as http:
+                    async with http.get(url, timeout=aiohttp.ClientTimeout(total=15)) as r:
+                        data = await r.content.read(IMAGE_MAX_BYTES + 1)
+                if len(data) > IMAGE_MAX_BYTES:
+                    notes.append("[GIF preview over the size limit; skipped]")
+                    continue
+                IMAGE_DIR.mkdir(parents=True, exist_ok=True)
+                path = IMAGE_DIR / f"{msg.id}_preview{i}.img"
+                path.write_bytes(data)
+                head = data[:12]
+                ext = ".png" if head.startswith(b"\x89PNG") else ".jpg" if head.startswith(b"\xff\xd8") else ".gif" if head.startswith(b"GIF8") else ".webp"
+                path = path.rename(path.with_suffix(ext))
+                notes.append((await self._checked_image(path)).replace("[image", "[GIF preview", 1))
+            except Exception as e:
+                notes.append(f"[GIF preview: download failed: {e}]")
+        return notes
 
     async def on_relationship_add(self, rel):
         """Someone sent the alt a friend request: tell Claude (once per person). Never accepted here."""
@@ -302,6 +378,7 @@ class Daemon:
                     parts.append(f"[voice message saved to {path}; transcription failed: {e}]")
             else:
                 parts.append(f"[attachment saved to {path}]")
+        parts += await self._gif_previews(msg)
         await self._add_inbox(msg.id, " ".join(parts) or "[empty message]", msg.created_at)
 
     async def _add_inbox(self, msg_id: int, text: str, created: dt.datetime, who: str = "USER"):
