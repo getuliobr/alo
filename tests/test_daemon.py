@@ -483,12 +483,12 @@ class SendVoiceTest(unittest.IsolatedAsyncioTestCase):
     async def test_voice_message_uses_pronounce_and_the_current_language(self):
         self.d.lang = "pt"
         # The real Speaker.pieces (markdown/link cleanup, `pronounce`, sentence split), without its models.
-        cfg = SimpleNamespace(cfg={"pronounce": {"Getulio": "Getúlio"}})
+        cfg = SimpleNamespace(cfg={"pronounce": {"Joao": "João"}})
         self.d.speaker.pieces = functools.partial(tts.Speaker.pieces, cfg)
         self.d.speaker.sentence = mock.Mock(wraps=self.d.speaker.sentence)
-        out, _, _ = await self.d.cmd_send("Getulio, pronto.", voice=True)
+        out, _, _ = await self.d.cmd_send("Joao, pronto.", voice=True)
         self.assertEqual(out, "SENT")
-        self.d.speaker.sentence.assert_called_once_with("Getúlio, pronto.", "pt")
+        self.d.speaker.sentence.assert_called_once_with("João, pronto.", "pt")
         self.assertEqual(self.d.lang, "pt")
 
     async def test_voice_message_guards(self):

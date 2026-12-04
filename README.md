@@ -66,7 +66,7 @@ See [SKILL.md](SKILL.md) for the commands and how Claude is meant to use them.
 | `lang` | Default voice language, `pt` or `en`. |
 | `tts` | `reverb` (default when downloaded) or `say`. |
 | `reverb_voices` | For example `{"pt": "pt_female_standard"}`. Any preset from `software-mansion/Reverb-TTS/voices/`. |
-| `pronounce` | Respellings for the voice, for example `{"Getulio": "Getúlio"}`. |
+| `pronounce` | Respellings for the voice, for example `{"Joao": "João"}`. |
 | `langs` | Languages accepted from speech recognition (default `["pt", "en"]`). Speech recognized as another language, or with low confidence, is treated as background noise. |
 | `filler` | `false` turns off the "hmm" at the end of your turn. |
 

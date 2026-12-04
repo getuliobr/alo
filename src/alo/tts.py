@@ -8,7 +8,7 @@ Engines:
 Pick with "tts" in ~/.config/alo/config.json. Reverb voices come from "reverb_voices"
 ({"pt": "pt_male_standard", "en": "en_male_narrator_1"} by default; any preset name from
 software-mansion/Reverb-TTS voices/ that has been downloaded works). "pronounce" maps words to
-how they should be spelled for the voice, e.g. {"Getulio": "Getúlio"}.
+how they should be spelled for the voice, e.g. {"Joao": "João"}.
 """
 
 from __future__ import annotations
