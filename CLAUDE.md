@@ -57,4 +57,4 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 - **Restarting the daemon:** code changes take effect only after `./alo stop`; the next CLI command starts the new code. Check `./alo status` first: stopping ends a live call and any `alo events` stream, so re-arm the Monitor afterwards.
 - **What tests and scripts must not touch:** `~/.config/alo/config.json` holds the alt account's Discord token (mode 600). Tests and scratch scripts must not read it, print it, or send real Discord commands.
-- **Public copy of the skill:** a generic copy of `SKILL.md` lives in the user's public `my-claude` repo (`skills/alo/SKILL.md`, PR #7). When the CLI or behaviour changes, update it too, without personal names, IDs or project names.
+- **Public copy of the skill:** a generic copy of `SKILL.md` lives in the user's public `my-claude` repo (getuliobr/claude, `skills/alo/SKILL.md`; PR #7 was merged on 2026-12-04). When the CLI or behaviour changes, update it too, committing straight to that repo's `main` (the user said so), without personal names, IDs or project names.
