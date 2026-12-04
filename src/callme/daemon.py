@@ -760,6 +760,23 @@ class Daemon:
             return f"ERROR: Discord refused the avatar: {e}", ERROR, None
         return "AVATAR_SET", OK, None
 
+    async def cmd_accept(self, name: str):
+        """Accept a pending friend request. Only when the user asked for it."""
+        import discord
+
+        pending = [r for r in self.client.relationships if r.type == discord.RelationshipType.incoming_request]
+        key = name.lstrip("@").lower()
+        match = [
+            r for r in pending
+            if key in (r.user.name.lower(), (getattr(r.user, "global_name", None) or "").lower(), str(r.user.id))
+        ]
+        if len(match) != 1:
+            names = ", ".join(r.user.name for r in pending) or "none"
+            return f"ERROR: no single pending friend request matches {name!r} (pending: {names})", ERROR, None
+        await match[0].accept()
+        self._mark_contacted(match[0].user)
+        return f"ACCEPTED {match[0].user.name}", OK, None
+
     async def cmd_replies(self, to: str, limit: int = 20):
         """Messages from a friend sent after the alt's last message to them (nothing older)."""
         try:

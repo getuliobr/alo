@@ -79,6 +79,9 @@ def main(argv: list[str] | None = None) -> int:
     vo.add_argument("name", nargs="?", help="e.g. pt_male_standard, custom_pt_1, or a path")
     vo.add_argument("--lang", help="pt or en (default: the current language)")
     vo.add_argument("--save", action="store_true", help="also make it the default in the config")
+    ac = sub.add_parser("accept", help="accept a pending friend request (only when the user asked)")
+    ac.add_argument("name", help="username, display name or id of who sent it")
+
     av = sub.add_parser("avatar", help="set the alt account's profile picture")
     av.add_argument("path", help="PNG or JPEG file")
     rp = sub.add_parser("replies", help="a friend's messages sent after the alt's last message to them")
@@ -132,6 +135,8 @@ def main(argv: list[str] | None = None) -> int:
         return client.request(req, timeout + 90)
     if cmd == "voice":
         return client.request({"cmd": "voice", "name": args.name, "lang": args.lang, "save": args.save}, 60)
+    if cmd == "accept":
+        return client.request({"cmd": "accept", "name": args.name}, 60)
     if cmd == "avatar":
         return client.request({"cmd": "avatar", "path": os.path.abspath(args.path)}, 60)
     if cmd == "replies":
