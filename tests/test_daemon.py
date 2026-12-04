@@ -749,5 +749,186 @@ class ReactionTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.d.inbox, [])
 
 
+class ConfirmTest(unittest.IsolatedAsyncioTestCase):
+    """`ask --confirm`: ✅/❌ put on the question, which answers end it, and the alt's own reactions
+    taken off afterwards whatever happened."""
+
+    make_daemon = DaemonTest.make_daemon
+    add = DaemonTest.add
+    dispatch = ReactionTest.dispatch
+
+    async def asyncSetUp(self):
+        await ReactionTest.asyncSetUp(self)
+        self.sent_id = discord.utils.time_snowflake(dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=5))
+        self.question = SimpleNamespace(id=self.sent_id, add_reaction=mock.AsyncMock(), remove_reaction=mock.AsyncMock())
+        self.d._send = mock.AsyncMock(return_value=self.question)
+        self.cache[self.sent_id] = dm_msg(self.sent_id, self.alt, self.d.dm, "Posso fazer o deploy?")
+
+    async def ask(self, timeout=3):
+        task = asyncio.create_task(self.d.cmd_ask("Posso fazer o deploy?", timeout=timeout, confirm=True))
+        await asyncio.sleep(0.05)
+        return task
+
+    async def answer(self, task, *payloads):
+        await self.dispatch(*payloads)
+        self.d.last_message_at = 0  # skip the 3 s "still typing" grace
+        return await asyncio.wait_for(task, 2)
+
+    def assert_reactions_cleaned_up(self):
+        self.assertEqual(self.question.add_reaction.await_args_list, [mock.call("✅"), mock.call("❌")])
+        self.assertEqual(
+            self.question.remove_reaction.await_args_list, [mock.call("✅", self.alt), mock.call("❌", self.alt)]
+        )
+
+    async def test_check_confirms(self):
+        out, code, commit = await self.answer(await self.ask(), reaction(ME, 10, message_id=self.sent_id, emoji="✅"))
+        lines = out.splitlines()
+        self.assertEqual(lines[:2], ["CONFIRMED", "SENT"])
+        self.assertIn('[reacted ✅ to your message', lines[2])
+        self.assertEqual(code, D.OK)
+        self.assert_reactions_cleaned_up()
+        commit()
+        self.assertEqual(self.d.inbox, [])
+
+    async def test_cross_declines(self):
+        out, code, _ = await self.answer(await self.ask(), reaction(ME, 10, message_id=self.sent_id, emoji="❌"))
+        self.assertEqual(out.splitlines()[0], "DECLINED")
+        self.assertEqual(code, D.OK)
+        self.assert_reactions_cleaned_up()
+
+    async def test_the_last_answer_counts(self):
+        out, _, _ = await self.answer(
+            await self.ask(),
+            reaction(ME, 10, message_id=self.sent_id, emoji="✅"),
+            reaction(ME, 10, message_id=self.sent_id, emoji="❌"),
+        )
+        self.assertEqual(out.splitlines()[0], "DECLINED")
+        self.assertIn("✅", out)  # both lines are shown
+
+    async def test_text_answer(self):
+        task = await self.ask()
+        await self.add(self.sent_id + 1000, "sim, mas só depois das 18h")
+        out, code, commit = await asyncio.wait_for(task, 2)
+        self.assertEqual(out.splitlines()[:2], ["ANSWERED_IN_TEXT", "SENT"])
+        self.assertIn("só depois das 18h", out)
+        self.assertEqual(code, D.OK)
+        self.assert_reactions_cleaned_up()
+
+    async def test_other_reactions_do_not_end_it_and_stay_queued(self):
+        other = self.sent_id - 50  # an older message
+        task = await self.ask(timeout=0.6)
+        await self.dispatch(
+            reaction(ME, 10, message_id=self.sent_id, emoji="👍"),  # the question, but not ✅/❌
+            reaction(ME, 10, message_id=other, emoji="✅"),  # ✅, but on another message
+        )
+        self.d.last_message_at = 0
+        await asyncio.sleep(0.1)
+        self.assertFalse(task.done())
+        out, code, commit = await asyncio.wait_for(task, 2)
+        self.assertEqual(out, "SENT\nNO_REPLY (waited 1s)")
+        self.assertEqual((code, commit), (D.SILENCE, None))
+        self.assertEqual(len(self.d.inbox), 2)  # kept for inbox/events
+        self.assert_reactions_cleaned_up()
+
+    async def test_stray_reactions_come_along_with_the_answer(self):
+        task = await self.ask()
+        await self.dispatch(reaction(ME, 10, message_id=self.sent_id, emoji="👍"))
+        out, _, commit = await self.answer(task, reaction(ME, 10, message_id=self.sent_id, emoji="✅"))
+        self.assertEqual(out.splitlines()[0], "CONFIRMED")
+        self.assertIn("👍", out)
+        commit()
+        self.assertEqual(self.d.inbox, [])
+
+    async def test_events_stream_does_not_take_what_the_confirm_ask_waits_on(self):
+        writer = FakeWriter()
+        stream = asyncio.create_task(self.d._stream_events(FakeReader(), writer))
+        self.addCleanup(stream.cancel)
+        await asyncio.sleep(0.05)
+        task = await self.ask(timeout=0.6)
+        await self.dispatch(reaction(ME, 10, message_id=self.sent_id, emoji="👍"))
+        self.assertNotIn("👍".encode(), writer.data)  # held while the ask runs
+        out, _, _ = await asyncio.wait_for(task, 2)
+        self.assertIn("NO_REPLY", out)
+        await asyncio.sleep(0.1)
+        self.assertIn("👍".encode(), writer.data)  # delivered by the stream once the ask is over
+        self.assertEqual(self.d.inbox, [])
+
+    async def ask_and_commit(self, timeout=3):
+        """Like the socket handler: commit right after the reply, with no await in between."""
+        out, code, commit = await self.d.cmd_ask("Posso fazer o deploy?", timeout=timeout, confirm=True)
+        if commit:
+            commit()
+        return out, code
+
+    def open_stream(self):
+        writer = FakeWriter()
+        stream = asyncio.create_task(self.d._stream_events(FakeReader(), writer))
+        self.addCleanup(stream.cancel)
+        return writer
+
+    async def test_events_stream_does_not_take_the_answer_while_reactions_come_off(self):
+        writer = self.open_stream()
+
+        async def slow(*a):
+            await asyncio.sleep(0.05)  # a real HTTP call yields to the loop
+
+        self.question.remove_reaction.side_effect = slow
+        task = asyncio.create_task(self.ask_and_commit())
+        await asyncio.sleep(0.05)
+        await self.dispatch(reaction(ME, 10, message_id=self.sent_id, emoji="✅"))
+        self.d.last_message_at = 0
+        out, code = await asyncio.wait_for(task, 2)
+        self.assertEqual(out.splitlines()[0], "CONFIRMED")
+        await asyncio.sleep(0.1)
+        self.assertNotIn("✅".encode(), writer.data)  # delivered once, by the ask
+        self.assertEqual(self.d.inbox, [])
+
+    async def test_a_click_while_the_reactions_go_on_still_answers(self):
+        writer = self.open_stream()
+
+        async def slow(*a):
+            await asyncio.sleep(0.05)
+
+        self.question.add_reaction.side_effect = slow
+        task = asyncio.create_task(self.ask_and_commit())
+        await asyncio.sleep(0.07)  # ✅ is on, ❌ is still being added
+        await self.dispatch(reaction(ME, 10, message_id=self.sent_id, emoji="✅"))
+        self.d.last_message_at = 0
+        out, _ = await asyncio.wait_for(task, 3)
+        self.assertEqual(out.splitlines()[0], "CONFIRMED")
+        self.assertNotIn("✅".encode(), writer.data)
+
+    async def test_a_click_counts_even_if_this_macs_clock_is_behind(self):
+        self.d._last_synthetic_id = 0
+        with mock.patch.object(self.d, "_synthetic_id", return_value=self.sent_id - 1000):
+            out, _, _ = await self.answer(await self.ask(), reaction(ME, 10, message_id=self.sent_id, emoji="✅"))
+        self.assertEqual(out.splitlines()[0], "CONFIRMED")
+
+    async def test_removal_failure_keeps_the_answer(self):
+        refusal = discord.HTTPException(SimpleNamespace(status=500, reason="oops"), "server error")
+        self.question.remove_reaction.side_effect = refusal
+        out, code, _ = await self.answer(await self.ask(), reaction(ME, 10, message_id=self.sent_id, emoji="✅"))
+        self.assertEqual(out.splitlines()[0], "CONFIRMED")
+        self.assertEqual(code, D.OK)
+        self.assertEqual(self.question.remove_reaction.await_count, 2)  # tried both
+
+    async def test_failing_to_add_reactions_still_waits_for_text(self):
+        self.question.add_reaction.side_effect = [None, RuntimeError("rate limited")]
+        task = await self.ask()
+        await self.add(self.sent_id + 1000, "pode")
+        out, _, _ = await asyncio.wait_for(task, 2)
+        lines = out.splitlines()
+        self.assertEqual(lines[:2], ["ANSWERED_IN_TEXT", "SENT"])
+        self.assertTrue(lines[2].startswith("NOTE: couldn't put ✅/❌"))
+        self.question.remove_reaction.assert_awaited_once_with("✅", self.alt)  # only what was added
+
+    async def test_refused_with_to_or_without_text(self):
+        for kw in (dict(text="Posso?", to="friend"), dict(text="  ")):
+            out, code, commit = await self.d.cmd_ask(confirm=True, timeout=1, **kw)
+            self.assertTrue(out.startswith("ERROR:"), out)
+            self.assertEqual((code, commit), (D.ERROR, None))
+        self.d._send.assert_not_awaited()
+
+
 if __name__ == "__main__":
     unittest.main()

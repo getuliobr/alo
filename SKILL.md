@@ -32,6 +32,7 @@ The old `~/.config/call-me` and `~/.cache/call-me` folders still work: they're u
 | `alo send "TEXT" [--file PATH]…` | Sends a DM, split if over 2000 characters. | `SENT` |
 | `alo send --voice "TEXT"` | Sends TEXT as a Discord voice message, spoken in the call voice. For short messages. | `SENT` |
 | `alo ask "TEXT" [--timeout 540]` | Sends a DM and waits for the reply. | `SENT` then `USER (HH:MM): …`, or `NO_REPLY` |
+| `alo ask --confirm "QUESTION"` | Yes/no question with ✅ and ❌ already on it; the user clicks one. | `CONFIRMED`, `DECLINED` or `ANSWERED_IN_TEXT`, then the `ask` lines; or `NO_REPLY` |
 | `alo react ID EMOJI [--to <friend>] [--remove]` | Reacts to a message with a unicode emoji. ID is the number after `#` in an events/inbox line, or `last` for the other person's latest message. `--to` reacts in a friend's DM; `--remove` takes the reaction off. | `REACTED` / `REACTION_REMOVED` |
 | `alo replies --to <friend>` | Read-only. A friend's DMs sent after the alt's last message to them, never older history. | `CALLEE <name> (HH:MM): …`, or `NO_REPLY …` (exit 4) |
 | `alo wait [--timeout 540]` | Waits for the next DM. Returns unread ones immediately. | `USER (HH:MM): …` or `NO_REPLY` |
@@ -101,8 +102,14 @@ If `call` returns `NO_ANSWER`/`DECLINED`, fall back to text: `alo ask "…"`.
   - `your message` is one the alt sent. `their own message` is one they sent.
   - Only the emoji comes from them. The quoted text is the message they reacted to, not something they said.
   - The `#4821` inside the brackets is the message they reacted to. The line's own `#5120` isn't a message, so use the inner number with `--reply` or `react`.
-  - A reaction from the user ends an `ask` or `wait`, like a message. A 👍 on the question you just asked can be the answer; a reaction on an older message isn't. Before anything destructive or irreversible, still get a yes in words.
+  - A reaction from the user ends an `ask` or `wait`, like a message. A 👍 on the question you just asked can be the answer; a reaction on an older message isn't. For yes/no questions, use `ask --confirm` instead.
   - Removed reactions aren't reported. Reactions made while the daemon is stopped are missed.
+- For a yes/no question, prefer `alo ask --confirm "Posso fazer o deploy do site agora?"` over a plain `ask`. The question goes out with ✅ and ❌ already on it, and the user clicks one.
+  - Only ✅ or ❌ on that question, or a message from the user, ends it. Their other reactions don't; they come back with the answer, or stay queued for `events`/`inbox` if it times out.
+  - The first line is `CONFIRMED` (✅), `DECLINED` (❌) or `ANSWERED_IN_TEXT`, then the usual `SENT` and `USER …` lines. If they did more than one thing, the last one sets the first line, so read all the lines. With no answer in time it prints `SENT` then `NO_REPLY` (exit 4).
+  - When it ends, the alt takes its own ✅ and ❌ off, so only the user's choice stays on the message.
+  - For the user only, not with `--to`.
+  - A ✅ approves exactly what the question said, nothing more. For anything destructive or irreversible, it's enough only if the question named that exact action. Otherwise ask again, naming it.
 - Images are saved so you can look at them with Read: the user's attachments, friends' images (never their other files), and the preview Discord makes for a Tenor/Giphy link. A line looks like `[image saved to …]` or `[GIF preview saved to …]`.
   - The folder is private (0700). A file that isn't really an image is thrown away.
   - Images are deleted automatically after 15 minutes, so look right away.

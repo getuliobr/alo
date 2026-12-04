@@ -71,6 +71,7 @@ def main(argv: list[str] | None = None) -> int:
     a.add_argument("--file", action="append", default=[])
     a.add_argument("--to", help="ask another friend of the alt; their reply is labelled CALLEE")
     a.add_argument("--reply", help="reply to a message: the #id shown in events/inbox output (e.g. 4821) or 'last'")
+    a.add_argument("--confirm", action="store_true", help="yes/no question: put ✅ and ❌ on it for the user to click (not with --to)")
 
     w = sub.add_parser("wait", help="wait for the user's next DM (returns unread ones right away)")
     w.add_argument("--timeout", type=float, default=540)
@@ -142,6 +143,8 @@ def main(argv: list[str] | None = None) -> int:
             req["to"] = args.to
         if args.reply:
             req["reply"] = args.reply
+        if args.confirm:
+            req["confirm"] = True
         return client.request(req, timeout + 90)
     if cmd == "voice":
         return client.request({"cmd": "voice", "name": args.name, "lang": args.lang, "save": args.save}, 60)

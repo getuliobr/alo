@@ -64,6 +64,7 @@ IDLE_EXIT = 2 * 3600  # daemon exits after this long with no requests and no cal
 CALL_IDLE_HANGUP = 10 * 60  # hang up if Claude sends no call command for this long
 HANGUP_DEBOUNCE = 2.0  # the user must be out of the call this long before we call it a hang-up
 DM_CHUNK = 1900
+CONFIRM_ANSWERS = {"✅": "CONFIRMED", "❌": "DECLINED"}  # `ask --confirm`: put on the question in this order
 VOICE_MAX_CHARS = 1000  # `send --voice` is for short notes; longer text goes as a normal DM
 DELIVERED_KEEP = 500  # ids of recently delivered DMs remembered (in the state file) to drop repeats
 TURN_COMPLETE = 0.7  # Smart Turn probability above which a pause ends the user's turn
@@ -394,7 +395,8 @@ class Daemon:
         text = f"[reacted {emoji} to {whose} #{str(payload.message_id)[-4:]}"
         if msg is not None:
             text += f': "{self._snippet(msg)}"'
-        await self._add_inbox(entry_id, text + "]", now, who=who)
+        reaction = {"message_id": payload.message_id, "emoji": emoji}  # what `ask --confirm` looks for
+        await self._add_inbox(entry_id, text + "]", now, who=who, reaction=reaction)
 
     @staticmethod
     def _snippet(msg, limit: int = 80) -> str:
@@ -482,14 +484,19 @@ class Daemon:
         parts += await self._gif_previews(msg)
         await self._add_inbox(msg.id, " ".join(parts) or "[empty message]", msg.created_at)
 
-    async def _add_inbox(self, msg_id: int, text: str, created: dt.datetime, who: str = "USER"):
+    async def _add_inbox(
+        self, msg_id: int, text: str, created: dt.datetime, who: str = "USER", reaction: dict | None = None
+    ):
         async with self.inbox_cond:
             # Startup catch-up and the live gateway can both deliver the same message. Dedupe by
             # id, not by id order: a voice message still being transcribed can arrive after later
             # messages were already read, and must not be dropped.
             if msg_id in self._delivered or any(m["id"] == msg_id for m in self.inbox):
                 return
-            self.inbox.append({"id": msg_id, "text": text, "at": _hhmm(created), "who": who})
+            entry = {"id": msg_id, "text": text, "at": _hhmm(created), "who": who}
+            if reaction:
+                entry["reaction"] = reaction
+            self.inbox.append(entry)
             self.inbox.sort(key=lambda m: m["id"])
             if who == "USER":
                 self.last_message_at = time.monotonic()  # ask/wait's grace period follows the user's messages only
@@ -764,26 +771,27 @@ class Daemon:
         self._state["delivered"] = sorted(self._delivered)
         self._save_state()
 
-    async def _wait_msgs(self, timeout: float, after_id: int = 0, with_callee: bool = False) -> list[dict]:
+    async def _wait_msgs(self, timeout: float, after_id: int = 0, with_callee: bool = False, ends=None) -> list[dict]:
         self.msg_waiters += 1
         try:
-            return await self._wait_msgs_inner(timeout, after_id, with_callee)
+            return await self._wait_msgs_inner(timeout, after_id, with_callee, ends)
         finally:
             self.msg_waiters -= 1
             async with self.inbox_cond:
                 self.inbox_cond.notify_all()
 
-    async def _wait_msgs_inner(self, timeout: float, after_id: int = 0, with_callee: bool = False) -> list[dict]:
+    async def _wait_msgs_inner(self, timeout: float, after_id: int = 0, with_callee: bool = False, ends=None) -> list[dict]:
         """Wait for the user's DMs (newer than after_id) and return all the user's unread ones.
 
-        Only the user's own messages end the wait. CALLEE entries (friends' DMs) share the inbox:
+        Only the user's own messages end the wait (or, with `ends`, only the entries it accepts). CALLEE entries (friends' DMs) share the inbox:
         with `with_callee` (used by `wait`) the ones already queued come back too, so they aren't
         missed when nothing else reads the inbox, but only while no events stream is open. An open
         stream delivers them itself, even during a wait, so each is delivered exactly once.
         """
+        ends = ends or (lambda m: m["who"] == "USER" and m["id"] > after_id)
         deadline = time.monotonic() + timeout
         async with self.inbox_cond:
-            while not any(m["who"] == "USER" and m["id"] > after_id for m in self.inbox):
+            while not any(ends(m) for m in self.inbox):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return []
@@ -1071,8 +1079,18 @@ class Daemon:
         return "\n".join(lines), OK, None
 
     async def cmd_ask(
-        self, text: str, timeout: float = 540, files: list[str] | None = None, to: str | None = None, reply: str | None = None
+        self,
+        text: str,
+        timeout: float = 540,
+        files: list[str] | None = None,
+        to: str | None = None,
+        reply: str | None = None,
+        confirm: bool = False,
     ):
+        if confirm:
+            if to:
+                return "ERROR: --confirm is only for the user; ask friends in words with `ask --to`", ERROR, None
+            return await self._ask_confirm(text, timeout, files, reply)
         if to:
             return await self._ask_other(text, timeout, files, to, reply)
         try:
@@ -1083,6 +1101,59 @@ class Daemon:
         if not msgs:
             return f"SENT\nNO_REPLY (waited {timeout:.0f}s)", SILENCE, None
         return "SENT\n" + self._format_msgs(msgs, before_id=sent.id if sent else None), OK, self._commit_msgs(msgs)
+
+    async def _ask_confirm(self, text: str, timeout: float, files: list[str] | None, reply: str | None):
+        """`ask --confirm`: a yes/no question with ✅ and ❌ already on it. It ends when the user clicks
+        one of them on this message, or writes; their other reactions don't end it and stay queued.
+        Whatever happens, the alt's own ✅/❌ come off at the end, so only the user's choice stays."""
+        if not (text or "").strip():
+            return "ERROR: --confirm needs the question as text", ERROR, None
+        # Own the user's entries for the whole run, not just the wait: adding and removing the
+        # reactions are network awaits, and an open events stream must not take the answer meanwhile.
+        # Released with no await before the reply goes out, like _wait_msgs.
+        self.msg_waiters += 1
+        try:
+            return await self._ask_confirm_owned(text, timeout, files, reply)
+        finally:
+            self.msg_waiters -= 1
+            async with self.inbox_cond:
+                self.inbox_cond.notify_all()
+
+    async def _ask_confirm_owned(self, text: str, timeout: float, files: list[str] | None, reply: str | None):
+        try:
+            sent = await self._send(text, files, reply=reply)
+        except LookupError as e:
+            return f"ERROR: {e}", ERROR, None
+        head, added = ["SENT"], []
+        try:
+            for emoji in CONFIRM_ANSWERS:
+                await sent.add_reaction(emoji)
+                added.append(emoji)
+        except Exception as e:
+            log.warning("couldn't add the --confirm reactions", exc_info=True)
+            head.append(f"NOTE: couldn't put ✅/❌ on the question ({e}); the user can still answer in text")
+
+        def answer(m: dict) -> str | None:
+            if m["who"] != "USER":
+                return None
+            r = m.get("reaction")
+            if r is not None:  # checked by message, not entry id: a reaction's id comes from this Mac's clock
+                return CONFIRM_ANSWERS.get(r["emoji"].replace("\ufe0f", "")) if r["message_id"] == sent.id else None
+            return "ANSWERED_IN_TEXT" if m["id"] > sent.id else None
+
+        try:
+            msgs = await self._wait_msgs(timeout, after_id=sent.id, ends=lambda m: answer(m) is not None)
+        finally:
+            for emoji in added:
+                try:
+                    await sent.remove_reaction(emoji, self.client.user)
+                except Exception:
+                    log.warning("couldn't take the alt's %s off the --confirm question", emoji, exc_info=True)
+        verdicts = [v for v in map(answer, msgs) if v]  # msgs are in id (time) order: the last answer counts
+        if not verdicts:
+            return "\n".join(head + [f"NO_REPLY (waited {timeout:.0f}s)"]), SILENCE, None
+        out = [verdicts[-1], *head, self._format_msgs(msgs, before_id=sent.id)]
+        return "\n".join(out), OK, self._commit_msgs(msgs)
 
     # -- call commands ---------------------------------------------------------------------------
 

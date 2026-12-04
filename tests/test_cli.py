@@ -75,5 +75,23 @@ class ReactTest(unittest.TestCase):
         )
 
 
+class AskConfirmTest(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(client, "request", return_value=0)  # never reach the real daemon
+        self.request = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_confirm_flag(self):
+        cli.main(["ask", "Posso?", "--confirm", "--timeout", "30"])
+        self.assertEqual(
+            self.request.call_args[0][0], {"cmd": "ask", "text": "Posso?", "timeout": 30, "files": [], "confirm": True}
+        )
+
+    def test_plain_ask_has_no_confirm_key(self):
+        # A daemon still running older code must keep taking plain asks.
+        cli.main(["ask", "Posso?"])
+        self.assertNotIn("confirm", self.request.call_args[0][0])
+
+
 if __name__ == "__main__":
     unittest.main()
