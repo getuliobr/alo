@@ -63,6 +63,7 @@ def main(argv: list[str] | None = None) -> int:
     se.add_argument("--file", action="append", default=[], help="attach a file (repeatable)")
     se.add_argument("--to", help="DM another friend of the alt instead of the user")
     se.add_argument("--reply", help="reply to a message: the #id shown in events/inbox output (e.g. 4821) or 'last'")
+    se.add_argument("--voice", action="store_true", help="send TEXT as a Discord voice message, spoken in the call voice (short messages)")
 
     a = sub.add_parser("ask", help="send a DM and wait for the user's reply")
     a.add_argument("text", help="message ('-' reads stdin)")
@@ -126,7 +127,9 @@ def main(argv: list[str] | None = None) -> int:
             req["to"] = args.to
         if args.reply:
             req["reply"] = args.reply
-        return client.request(req, 60)
+        if args.voice:
+            req["voice"] = True  # only when set: a daemon running older code then still takes plain sends
+        return client.request(req, 180 if args.voice else 60)  # the first voice message loads the TTS model
     if cmd == "ask":
         timeout = min(args.timeout, MAX_WAIT)
         req = {"cmd": "ask", "text": _text(args.text), "timeout": timeout, "files": _files(args.file)}

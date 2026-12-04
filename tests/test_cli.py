@@ -37,5 +37,25 @@ class FilePathsTest(unittest.TestCase):
         self.assertEqual(self.sent(["send", "hi"])["files"], [])
 
 
+class SendVoiceFlagTest(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(client, "request", return_value=0)  # never reach the real daemon
+        self.request = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_voice_flag_reaches_the_daemon_with_a_longer_timeout(self):
+        self.assertEqual(cli.main(["send", "oi", "--voice", "--to", "friend", "--reply", "last"]), 0)
+        req, timeout = self.request.call_args[0]
+        self.assertEqual(req, {"cmd": "send", "text": "oi", "files": [], "to": "friend", "reply": "last", "voice": True})
+        self.assertGreater(timeout, 60)
+
+    def test_plain_send_has_no_voice_key(self):
+        # A daemon still running older code must keep taking plain sends.
+        cli.main(["send", "oi"])
+        req, timeout = self.request.call_args[0]
+        self.assertEqual(req, {"cmd": "send", "text": "oi", "files": []})
+        self.assertEqual(timeout, 60)
+
+
 if __name__ == "__main__":
     unittest.main()

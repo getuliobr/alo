@@ -2,7 +2,9 @@
 ask --to, hangup and call cleanup. No network, no models, nothing under ~/.cache/alo."""
 
 import asyncio
+import base64
 import datetime as dt
+import functools
 import json
 import logging
 import tempfile
@@ -13,8 +15,10 @@ from types import SimpleNamespace
 from unittest import mock
 
 import discord
+import numpy as np
 
 from alo import daemon as D
+from alo import tts
 
 NOW = dt.datetime.now(dt.timezone.utc)
 ME, FRIEND = 1, 2
@@ -36,6 +40,12 @@ class FakeSpeaker:
 
     def pieces(self, text):
         return [text] if text else []
+
+    def sentence(self, text, lang):
+        """Half a second of a 220 Hz tone, 48 kHz stereo s16le: no model, no MLX."""
+        t = np.arange(24_000) / 48_000
+        mono = (np.sin(2 * np.pi * 220 * t) * 8000).astype("<i2")
+        return np.repeat(mono[:, None], 2, axis=1).tobytes()
 
 
 class FakeTranscriber:
@@ -407,6 +417,134 @@ class DaemonTest(unittest.IsolatedAsyncioTestCase):
         vc.disconnect.assert_awaited()
         await asyncio.sleep(0)
         self.assertTrue(renders[0].cancelled())
+
+
+class SendVoiceTest(unittest.IsolatedAsyncioTestCase):
+    """`send --voice`: the request on the wire, the guards, and the text path left alone. Discord's
+    HTTP call and ffmpeg are mocked; the speaker is FakeSpeaker (a sine tone, no model)."""
+
+    make_daemon = DaemonTest.make_daemon
+
+    async def asyncSetUp(self):
+        await DaemonTest.asyncSetUp(self)
+        self.posted = []
+
+        async def send_message(channel_id, *, params):
+            parts = {part["name"]: part for part in params.multipart}
+            fp = parts["files[0]"]["data"]
+            self.posted.append({
+                "channel_id": channel_id,
+                "payload": json.loads(parts["payload_json"]["data"]),
+                "filename": parts["files[0]"]["filename"],
+                "file": fp.read(),
+            })
+            return {"id": "999"}
+
+        for target, name, value in [
+            (self.d.client.http, "send_message", send_message),
+            (D.voicemsg, "to_ogg", mock.AsyncMock(return_value=b"OggS fake opus")),
+        ]:
+            p = mock.patch.object(target, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    async def test_voice_message_request_shape(self):
+        out, code, commit = await self.d.cmd_send("Oi, terminei o deploy.", voice=True)
+        self.assertEqual((out, code, commit), ("SENT", D.OK, None))
+        [sent] = self.posted
+        self.assertEqual(sent["channel_id"], self.d.dm.id)
+        payload = sent["payload"]
+        self.assertEqual(payload["flags"], 8192)
+        self.assertNotIn("content", payload)  # Discord refuses voice messages that carry text
+        [att] = payload["attachments"]
+        self.assertEqual(att["id"], "0")
+        self.assertTrue(att["filename"].endswith(".ogg"))
+        self.assertEqual(sent["filename"], att["filename"])
+        self.assertIsInstance(att["duration_secs"], float)
+        self.assertAlmostEqual(att["duration_secs"], 0.5)
+        wave = base64.b64decode(att["waveform"])
+        self.assertTrue(1 <= len(wave) <= 256)
+        self.assertEqual(sent["file"], b"OggS fake opus")
+        self.assertNotIn("message_reference", payload)
+
+    async def test_voice_message_to_a_friend_with_reply(self):
+        friend = SimpleNamespace(id=FRIEND, name="friend")
+        fdm = SimpleNamespace(id=50, recipient=friend)
+        self.d._target = mock.AsyncMock(return_value=(friend, fdm))
+        self.d._resolve_reply = mock.AsyncMock(return_value=123456789012345678)
+        out, code, _ = await self.d.cmd_send("Oi!", to="friend", reply="last", voice=True)
+        self.assertEqual((out, code), ("SENT to friend", D.OK))
+        self.d._target.assert_awaited_once_with("friend")
+        [sent] = self.posted
+        self.assertEqual(sent["channel_id"], 50)
+        ref = sent["payload"]["message_reference"]
+        self.assertEqual((ref["message_id"], ref["channel_id"]), (123456789012345678, 50))
+
+    async def test_voice_message_uses_pronounce_and_the_current_language(self):
+        self.d.lang = "pt"
+        # The real Speaker.pieces (markdown/link cleanup, `pronounce`, sentence split), without its models.
+        cfg = SimpleNamespace(cfg={"pronounce": {"Getulio": "Getúlio"}})
+        self.d.speaker.pieces = functools.partial(tts.Speaker.pieces, cfg)
+        self.d.speaker.sentence = mock.Mock(wraps=self.d.speaker.sentence)
+        out, _, _ = await self.d.cmd_send("Getulio, pronto.", voice=True)
+        self.assertEqual(out, "SENT")
+        self.d.speaker.sentence.assert_called_once_with("Getúlio, pronto.", "pt")
+        self.assertEqual(self.d.lang, "pt")
+
+    async def test_voice_message_guards(self):
+        cases = [
+            dict(text="hi", files=["/tmp/a.png"]),
+            dict(text=""),
+            dict(text="x" * (D.VOICE_MAX_CHARS + 1)),
+        ]
+        for kw in cases:
+            out, code, commit = await self.d.cmd_send(voice=True, **kw)
+            self.assertTrue(out.startswith("ERROR:"), out)
+            self.assertEqual((code, commit), (D.ERROR, None))
+        self.assertEqual(self.posted, [])
+
+    async def test_voice_message_unknown_friend(self):
+        with mock.patch.object(type(self.d.client), "friends", new_callable=mock.PropertyMock, return_value=[]):
+            out, code, _ = await self.d.cmd_send("Oi!", to="nobody", voice=True)
+        self.assertTrue(out.startswith("ERROR: no single friend"), out)
+        self.assertEqual(code, D.ERROR)
+        self.assertEqual(self.posted, [])
+
+    async def test_voice_message_refused_by_discord_is_an_error(self):
+        refusal = discord.HTTPException(
+            SimpleNamespace(status=400, reason="Bad Request"), {"code": 50161, "message": "Voice messages need metadata"}
+        )
+        with mock.patch.object(self.d.client.http, "send_message", mock.AsyncMock(side_effect=refusal)):
+            out, code, commit = await self.d.cmd_send("Oi!", voice=True)
+        self.assertTrue(out.startswith("ERROR: Discord refused the voice message"), out)
+        self.assertEqual((code, commit), (D.ERROR, None))
+
+    async def test_encoding_failure_is_an_error(self):
+        with mock.patch.object(D.voicemsg, "to_ogg", mock.AsyncMock(side_effect=RuntimeError("ffmpeg broke"))):
+            out, code, _ = await self.d.cmd_send("Oi!", voice=True)
+        self.assertIn("ffmpeg broke", out)
+        self.assertEqual(code, D.ERROR)
+        self.assertEqual(self.posted, [])
+
+    async def test_text_send_reply_reference(self):
+        """The real _send (now through _reference) still builds the same reply reference."""
+        self.d._resolve_reply = mock.AsyncMock(return_value=123456789012345678)
+        await self.d._send("hi", reply="last")
+        ref = self.d.dm.send.await_args.kwargs["reference"]
+        self.assertEqual((ref.message_id, ref.channel_id, ref.fail_if_not_exists), (123456789012345678, 10, False))
+        self.d._resolve_reply.assert_awaited_once_with(self.d.dm, "last")
+        await self.d._send("no reply")
+        self.assertIsNone(self.d.dm.send.await_args.kwargs["reference"])
+        self.assertEqual(self.d.dm.send.await_args.args, ("no reply",))
+
+    async def test_text_send_is_unchanged(self):
+        self.d._send = mock.AsyncMock()
+        with mock.patch.object(D.voicemsg, "send", mock.AsyncMock()) as voice_send:
+            out, code, commit = await self.d.cmd_send("plain text", files=["/tmp/a.txt"], reply="last")
+        self.assertEqual((out, code, commit), ("SENT", D.OK, None))
+        self.d._send.assert_awaited_once_with("plain text", ["/tmp/a.txt"], self.d.dm, "last")
+        voice_send.assert_not_awaited()
+        self.assertEqual(self.posted, [])
 
 
 if __name__ == "__main__":

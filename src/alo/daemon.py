@@ -22,7 +22,7 @@ import traceback
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import mlx_worker
+from . import mlx_worker, voicemsg
 from .common import STATE_DIR, load_opus, require_config, voice_for
 from .stt import Transcriber, guess_lang
 from .tts import Speaker
@@ -64,6 +64,7 @@ IDLE_EXIT = 2 * 3600  # daemon exits after this long with no requests and no cal
 CALL_IDLE_HANGUP = 10 * 60  # hang up if Claude sends no call command for this long
 HANGUP_DEBOUNCE = 2.0  # the user must be out of the call this long before we call it a hang-up
 DM_CHUNK = 1900
+VOICE_MAX_CHARS = 1000  # `send --voice` is for short notes; longer text goes as a normal DM
 DELIVERED_KEEP = 500  # ids of recently delivered DMs remembered (in the state file) to drop repeats
 TURN_COMPLETE = 0.7  # Smart Turn probability above which a pause ends the user's turn
 TURN_MIN_SILENCE = 0.5  # even then, wait this long after the last word: people pause for breath
@@ -640,11 +641,7 @@ class Daemon:
         import discord
 
         dm = dm or self.dm
-        ref = None
-        if reply:
-            ref = discord.MessageReference(
-                message_id=await self._resolve_reply(dm, reply), channel_id=dm.id, fail_if_not_exists=False
-            )
+        ref = await self._reference(dm, reply) if reply else None
         chunks = [text[i : i + DM_CHUNK] for i in range(0, len(text), DM_CHUNK)] or [""]
         sent = None
         for i, chunk in enumerate(chunks):
@@ -654,6 +651,13 @@ class Daemon:
                 continue
             sent = await dm.send(chunk or None, files=dfiles or None, reference=ref if sent is None else None)
         return sent
+
+    async def _reference(self, dm, reply: str):
+        import discord
+
+        return discord.MessageReference(
+            message_id=await self._resolve_reply(dm, reply), channel_id=dm.id, fail_if_not_exists=False
+        )
 
     async def _resolve_reply(self, dm, reply: str) -> int:
         """Message id for --reply: a full id, its last digits as shown after '#' in events/inbox, or
@@ -781,12 +785,45 @@ class Daemon:
             except Exception:
                 pass
 
-    async def cmd_send(self, text: str, files: list[str] | None = None, to: str | None = None, reply: str | None = None):
+    async def cmd_send(
+        self, text: str, files: list[str] | None = None, to: str | None = None, reply: str | None = None, voice: bool = False
+    ):
+        if voice:
+            return await self._send_voice(text, files, to, reply)
         try:
             user, dm = await self._target(to)
             await self._send(text, files, dm, reply)
         except LookupError as e:
             return f"ERROR: {e}", ERROR, None
+        return "SENT" + (f" to {user.name}" if to else ""), OK, None
+
+    async def _send_voice(self, text: str, files: list[str] | None, to: str | None, reply: str | None):
+        """`send --voice`: speak TEXT with the call voice (current language, `pronounce` applied) and
+        send it as a Discord voice message."""
+        import discord
+
+        if files:
+            return "ERROR: a voice message can't carry files; send them with a separate `alo send --file`", ERROR, None
+        if len(text) > VOICE_MAX_CHARS:
+            return f"ERROR: too long for a voice message ({len(text)} characters, max {VOICE_MAX_CHARS}); send it as text", ERROR, None
+        if not self.speaker.pieces(text):
+            return "ERROR: nothing to say (no words left once links and markdown are dropped)", ERROR, None
+        try:
+            user, dm = await self._target(to)
+            ref = (await self._reference(dm, reply)).to_message_reference_dict() if reply else None
+        except LookupError as e:
+            return f"ERROR: {e}", ERROR, None
+        try:
+            pcm = await self._render(text, None)  # the Speaker calls use; loads only Reverb if it isn't yet
+            if not pcm:
+                return "ERROR: speech synthesis produced no audio", ERROR, None
+            ogg = await voicemsg.to_ogg(pcm)
+            await voicemsg.send(self.client, dm, ogg, pcm, ref)
+        except discord.HTTPException as e:
+            return f"ERROR: Discord refused the voice message: {e}", ERROR, None
+        except Exception as e:
+            log.exception("voice message failed")
+            return f"ERROR: voice message failed: {e}", ERROR, None
         return "SENT" + (f" to {user.name}" if to else ""), OK, None
 
     async def cmd_inbox(self):
