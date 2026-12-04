@@ -153,6 +153,7 @@ class Daemon:
         c.event(self.on_message)
         c.event(self.on_typing)
         c.event(self.on_relationship_add)
+        c.event(self.on_relationship_update)
 
     # -- persistence ---------------------------------------------------------------------------
 
@@ -183,7 +184,7 @@ class Daemon:
         import discord
 
         for rel in self.client.relationships:  # requests that came in while the daemon was down
-            if rel.type == discord.RelationshipType.incoming_request:
+            if rel.type in (discord.RelationshipType.incoming_request, discord.RelationshipType.outgoing_request):
                 await self.on_relationship_add(rel)
         log.warning("ready as %s; reaching %s", self.client.user, self.user)
 
@@ -314,9 +315,13 @@ class Daemon:
         return notes
 
     async def on_relationship_add(self, rel):
-        """Someone sent the alt a friend request: tell Claude (once per person). Never accepted here."""
+        """Someone sent the alt a friend request: tell Claude (once per person). Never accepted here.
+        A request the alt sent (`alo friend`, so the user asked) makes that person contacted."""
         import discord
 
+        if rel.type == discord.RelationshipType.outgoing_request:
+            self._mark_contacted(rel.user)
+            return
         if rel.type != discord.RelationshipType.incoming_request:
             return
         seen = set(self._state.get("friend_requests_seen") or [])
@@ -329,6 +334,18 @@ class Daemon:
         now = dt.datetime.now(dt.timezone.utc)
         text = f"[sent the alt a friend request ({shown}, @{u.name}); not accepted, only the user decides]"
         await self._add_inbox(discord.utils.time_snowflake(now), text, now, who=f"FRIEND_REQUEST {u.name}")
+
+    async def on_relationship_update(self, old, new):
+        """Someone accepted the alt's friend request: tell Claude, labelled CALLEE (never an instruction)."""
+        import discord
+
+        if old.type != discord.RelationshipType.outgoing_request or new.type != discord.RelationshipType.friend:
+            return
+        self._mark_contacted(new.user)
+        now = dt.datetime.now(dt.timezone.utc)
+        await self._add_inbox(
+            discord.utils.time_snowflake(now), "[accepted the alt's friend request]", now, who=f"CALLEE {new.user.name}"
+        )
 
     async def _reply_context(self, msg) -> str:
         """'[replying to Claude: "..."]' when the message is a Discord reply, else ''."""
@@ -881,6 +898,30 @@ class Daemon:
         await match[0].accept()
         self._mark_contacted(match[0].user)
         return f"ACCEPTED {match[0].user.name}", OK, None
+
+    async def cmd_friend(self, name: str):
+        """Send a friend request from the alt. Only when the user asked for it."""
+        import discord
+
+        username = name.strip().lstrip("@")
+        if not username:
+            return "ERROR: give a username", ERROR, None
+        key = username.lower()
+        for r in self.client.relationships:
+            if key in (r.user.name.lower(), str(r.user.id)):
+                if r.type == discord.RelationshipType.friend:
+                    return f"ALREADY_FRIENDS {r.user.name}", OK, None
+                if r.type == discord.RelationshipType.outgoing_request:
+                    return f"ALREADY_SENT friend request to {r.user.name} (still pending)", OK, None
+                if r.type == discord.RelationshipType.incoming_request:
+                    return f"ERROR: {r.user.name} already sent the alt a request; use `alo accept {r.user.name}` if the user wants it", ERROR, None
+        try:
+            await self.client.send_friend_request(username)
+        except discord.Forbidden as e:
+            return f"ERROR: Discord won't let the alt add {username}: {e}", ERROR, None
+        except Exception as e:
+            return f"ERROR: friend request to {username} failed: {e}", ERROR, None
+        return f"FRIEND_REQUEST_SENT to {username}", OK, None
 
     async def cmd_replies(self, to: str, limit: int = 20):
         """Messages from a friend sent after the alt's last message to them (nothing older)."""

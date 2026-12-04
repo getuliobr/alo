@@ -81,6 +81,8 @@ def main(argv: list[str] | None = None) -> int:
     vo.add_argument("--save", action="store_true", help="also make it the default in the config")
     ac = sub.add_parser("accept", help="accept a pending friend request (only when the user asked)")
     ac.add_argument("name", help="username, display name or id of who sent it")
+    fr = sub.add_parser("friend", help="send a friend request from the alt (only when the user asked)")
+    fr.add_argument("name", help="their Discord username")
 
     av = sub.add_parser("avatar", help="set the alt account's profile picture")
     av.add_argument("path", help="PNG or JPEG file")
@@ -137,6 +139,8 @@ def main(argv: list[str] | None = None) -> int:
         return client.request({"cmd": "voice", "name": args.name, "lang": args.lang, "save": args.save}, 60)
     if cmd == "accept":
         return client.request({"cmd": "accept", "name": args.name}, 60)
+    if cmd == "friend":
+        return client.request({"cmd": "friend", "name": args.name}, 60)
     if cmd == "avatar":
         return client.request({"cmd": "avatar", "path": os.path.abspath(args.path)}, 60)
     if cmd == "replies":

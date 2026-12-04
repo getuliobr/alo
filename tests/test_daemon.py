@@ -124,6 +124,21 @@ class DaemonTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.ids(), [])
         self.assertIn(5, self.state()["delivered"])
 
+    async def test_friend_request_the_alt_sent_marks_contacted_and_reports_acceptance(self):
+        import discord
+
+        out = discord.RelationshipType.outgoing_request
+        user = SimpleNamespace(id=7, name="newfriend")
+        await self.d.on_relationship_add(SimpleNamespace(type=out, user=user))
+        self.assertIn(7, self.state()["contacted"])
+        self.assertEqual(self.d.inbox, [])
+        await self.d.on_relationship_update(
+            SimpleNamespace(type=out, user=user), SimpleNamespace(type=discord.RelationshipType.friend, user=user)
+        )
+        [entry] = self.d.inbox
+        self.assertEqual(entry["who"], "CALLEE newfriend")
+        self.assertIn("accepted", entry["text"])
+
     async def test_inbox_stays_in_id_order(self):
         await self.add(20, "later")
         await self.add(10, "earlier")
