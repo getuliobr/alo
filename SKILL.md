@@ -17,8 +17,8 @@ models while the phone rings.
 
 The CLI is `~/.claude/skills/alo/alo`. A background daemon holds the Discord connection.
 The first command starts it (about 3 s), and it exits after 2 idle hours.
-The old `callme` command still works for now, and so do the old `~/.config/call-me` and
-`~/.cache/call-me` folders: they're used while `~/.config/alo` / `~/.cache/alo` don't exist.
+The old `~/.config/call-me` and `~/.cache/call-me` folders still work: they're used while
+`~/.config/alo` / `~/.cache/alo` don't exist.
 
 ## Commands
 

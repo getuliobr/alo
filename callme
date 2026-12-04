@@ -1,5 +1,0 @@
-#!/bin/bash
-# Old name of the alo command, kept for now so existing `callme ...` commands keep working.
-# Resolves symlinks like ./alo does, then runs the alo wrapper next to it.
-DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
-exec "$DIR/alo" "$@"
