@@ -72,6 +72,10 @@ def main(argv: list[str] | None = None) -> int:
     a.add_argument("--to", help="ask another friend of the alt; their reply is labelled CALLEE")
     a.add_argument("--reply", help="reply to a message: the #id shown in events/inbox output (e.g. 4821) or 'last'")
     a.add_argument("--confirm", action="store_true", help="yes/no question: put ✅ and ❌ on it for the user to click (not with --to)")
+    a.add_argument(
+        "--choices", nargs="+", metavar="OPTION",
+        help="multiple choice (2-20 options, after the question): listed as 🇦 🇧 … with those reactions on it (not with --to)",
+    )
 
     w = sub.add_parser("wait", help="wait for the user's next DM (returns unread ones right away)")
     w.add_argument("--timeout", type=float, default=540)
@@ -85,6 +89,11 @@ def main(argv: list[str] | None = None) -> int:
     ac.add_argument("name", help="username, display name or id of who sent it")
     fr = sub.add_parser("friend", help="send a friend request from the alt (only when the user asked)")
     fr.add_argument("name", help="their Discord username")
+
+    mu = sub.add_parser("mute", help="stop a friend's messages from reaching Claude (nothing changes on Discord)")
+    mu.add_argument("name", help="username, display name or id")
+    um = sub.add_parser("unmute", help="let a muted friend's messages through again")
+    um.add_argument("name", help="username, display name or id")
 
     av = sub.add_parser("avatar", help="set the alt account's profile picture")
     av.add_argument("path", help="PNG or JPEG file")
@@ -145,6 +154,8 @@ def main(argv: list[str] | None = None) -> int:
             req["reply"] = args.reply
         if args.confirm:
             req["confirm"] = True
+        if args.choices is not None:
+            req["choices"] = args.choices
         return client.request(req, timeout + 90)
     if cmd == "voice":
         return client.request({"cmd": "voice", "name": args.name, "lang": args.lang, "save": args.save}, 60)
@@ -152,6 +163,8 @@ def main(argv: list[str] | None = None) -> int:
         return client.request({"cmd": "accept", "name": args.name}, 60)
     if cmd == "friend":
         return client.request({"cmd": "friend", "name": args.name}, 60)
+    if cmd in ("mute", "unmute"):
+        return client.request({"cmd": cmd, "name": args.name}, 30)
     if cmd == "avatar":
         return client.request({"cmd": "avatar", "path": os.path.abspath(args.path)}, 60)
     if cmd == "react":

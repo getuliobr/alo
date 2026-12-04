@@ -87,10 +87,29 @@ class AskConfirmTest(unittest.TestCase):
             self.request.call_args[0][0], {"cmd": "ask", "text": "Posso?", "timeout": 30, "files": [], "confirm": True}
         )
 
+    def test_choices(self):
+        cli.main(["ask", "Qual?", "--choices", "Um", "Dois", "Três", "--timeout", "30"])
+        req = self.request.call_args[0][0]
+        self.assertEqual(req["choices"], ["Um", "Dois", "Três"])
+        self.assertEqual((req["text"], req["timeout"]), ("Qual?", 30))
+
     def test_plain_ask_has_no_confirm_key(self):
         # A daemon still running older code must keep taking plain asks.
         cli.main(["ask", "Posso?"])
         self.assertNotIn("confirm", self.request.call_args[0][0])
+        self.assertNotIn("choices", self.request.call_args[0][0])
+
+
+class MuteCliTest(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(client, "request", return_value=0)  # never reach the real daemon
+        self.request = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_mute_and_unmute(self):
+        for cmd in ("mute", "unmute"):
+            cli.main([cmd, "somefriend"])
+            self.assertEqual(self.request.call_args[0][0], {"cmd": cmd, "name": "somefriend"})
 
 
 if __name__ == "__main__":

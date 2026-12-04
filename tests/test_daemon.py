@@ -919,7 +919,7 @@ class ConfirmTest(unittest.IsolatedAsyncioTestCase):
         out, _, _ = await asyncio.wait_for(task, 2)
         lines = out.splitlines()
         self.assertEqual(lines[:2], ["ANSWERED_IN_TEXT", "SENT"])
-        self.assertTrue(lines[2].startswith("NOTE: couldn't put ✅/❌"))
+        self.assertTrue(lines[2].startswith("NOTE: couldn't put all of ✅/❌"))
         self.question.remove_reaction.assert_awaited_once_with("✅", self.alt)  # only what was added
 
     async def test_refused_with_to_or_without_text(self):
@@ -928,6 +928,246 @@ class ConfirmTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(out.startswith("ERROR:"), out)
             self.assertEqual((code, commit), (D.ERROR, None))
         self.d._send.assert_not_awaited()
+
+
+class ChoicesTest(unittest.IsolatedAsyncioTestCase):
+    """`ask --choices`: the options listed with 🇦 🇧 …, those reactions on the question, a click
+    answers with the option, and the alt's own letters come off afterwards."""
+
+    make_daemon = DaemonTest.make_daemon
+    add = DaemonTest.add
+    dispatch = ReactionTest.dispatch
+    answer = ConfirmTest.answer
+    OPTIONS = ["Opção um", "Opção dois", "Opção três"]
+    A, B, C = "\U0001F1E6", "\U0001F1E7", "\U0001F1E8"  # what reaction events carry: bare code points
+
+    async def asyncSetUp(self):
+        await ConfirmTest.asyncSetUp(self)
+
+    async def ask(self, options=None, timeout=3):
+        task = asyncio.create_task(self.d.cmd_ask("Qual?", timeout=timeout, choices=options or self.OPTIONS))
+        await asyncio.sleep(0.05)
+        return task
+
+    def click(self, emoji):
+        return reaction(ME, 10, message_id=self.sent_id, emoji=emoji)
+
+    async def test_the_message_lists_the_options_and_carries_the_letters(self):
+        await self.answer(await self.ask(), self.click(self.A))
+        self.d._send.assert_awaited_once_with("Qual?\n🇦 Opção um\n🇧 Opção dois\n🇨 Opção três", None, reply=None)
+        self.assertEqual(self.question.add_reaction.await_args_list, [mock.call(e) for e in (self.A, self.B, self.C)])
+        self.assertEqual(
+            self.question.remove_reaction.await_args_list, [mock.call(e, self.alt) for e in (self.A, self.B, self.C)]
+        )
+
+    async def test_each_letter_maps_to_its_option(self):
+        for emoji, expected in zip((self.A, self.B, self.C), ("CHOICE A: Opção um", "CHOICE B: Opção dois", "CHOICE C: Opção três")):
+            out, code, commit = await self.answer(await self.ask(), self.click(emoji))
+            self.assertEqual(out.splitlines()[:2], [expected, "SENT"])
+            self.assertEqual(code, D.OK)
+            commit()
+
+    async def test_twenty_options_and_a_variation_selector(self):
+        options = [f"opção {i}" for i in range(1, 21)]
+        out, _, _ = await self.answer(await self.ask(options), self.click("\U0001F1F9\ufe0f"))  # 🇹 + VS16
+        self.assertEqual(out.splitlines()[0], "CHOICE T: opção 20")
+        self.assertEqual(self.question.add_reaction.await_count, 20)
+        self.assertEqual(self.question.remove_reaction.await_count, 20)
+
+    async def test_the_last_click_counts(self):
+        out, _, _ = await self.answer(await self.ask(), self.click(self.A), self.click(self.B))
+        self.assertEqual(out.splitlines()[0], "CHOICE B: Opção dois")
+
+    async def test_text_answer(self):
+        task = await self.ask()
+        await self.add(self.sent_id + 1000, "nenhuma das três")
+        out, code, _ = await asyncio.wait_for(task, 2)
+        self.assertEqual(out.splitlines()[:2], ["ANSWERED_IN_TEXT", "SENT"])
+        self.assertEqual(code, D.OK)
+
+    async def test_other_reactions_do_not_end_it(self):
+        task = await self.ask(timeout=0.6)
+        await self.dispatch(
+            self.click("👍"),
+            self.click("\U0001F1E9"),  # 🇩: a letter, but not one of the three options
+            reaction(ME, 10, message_id=self.sent_id - 50, emoji=self.A),  # 🇦 on another message
+        )
+        self.d.last_message_at = 0
+        await asyncio.sleep(0.1)
+        self.assertFalse(task.done())
+        out, code, commit = await asyncio.wait_for(task, 2)
+        self.assertEqual(out, "SENT\nNO_REPLY (waited 1s)")
+        self.assertEqual((code, commit), (D.SILENCE, None))
+        self.assertEqual(len(self.d.inbox), 3)  # kept for inbox/events
+        self.assertEqual(self.question.remove_reaction.await_count, 3)
+
+    async def test_cleanup_after_a_failed_add_removes_only_what_was_added(self):
+        self.question.add_reaction.side_effect = [None, None, RuntimeError("rate limited")]
+        task = await self.ask()
+        await self.add(self.sent_id + 1000, "a primeira")
+        out, _, _ = await asyncio.wait_for(task, 2)
+        self.assertTrue(out.splitlines()[2].startswith("NOTE: couldn't put all of 🇦/🇧/🇨 on the question"))
+        self.assertEqual(self.question.remove_reaction.await_args_list, [mock.call(e, self.alt) for e in (self.A, self.B)])
+
+    async def test_argument_checks(self):
+        cases = [
+            (dict(choices=["só uma"]), "2 to 20 options, not 1"),
+            (dict(choices=[str(i) for i in range(21)]), "2 to 20 options, not 21"),
+            (dict(choices=["um", "  "]), "empty option"),
+            (dict(choices=["um", "dois"], confirm=True), "don't go together"),
+            (dict(choices=["um", "dois"], to="friend"), "only for the user"),
+            (dict(choices=["um", "dois"], text=" "), "needs the question"),
+            (dict(choices=["x" * 1000, "y" * 1000]), "too long for one message"),
+        ]
+        for kw, expected in cases:
+            kw = {"text": "Qual?", "timeout": 1, **kw}
+            out, code, commit = await self.d.cmd_ask(**kw)
+            self.assertIn(expected, out)
+            self.assertEqual((code, commit), (D.ERROR, None))
+        self.d._send.assert_not_awaited()
+
+
+class MuteTest(unittest.IsolatedAsyncioTestCase):
+    """`alo mute`: a muted friend's DMs, reactions, call notices and requests never reach the inbox."""
+
+    make_daemon = DaemonTest.make_daemon
+    dispatch = ReactionTest.dispatch
+
+    async def asyncSetUp(self):
+        await DaemonTest.asyncSetUp(self)
+        self.alt = SimpleNamespace(id=ALT, name="alt")
+        self.friend = SimpleNamespace(id=FRIEND, name="friend", global_name="Friendly")
+        self.other = SimpleNamespace(id=4, name="other", global_name=None)
+        self.main = SimpleNamespace(id=ME, name="me", global_name="Me")  # the user, a friend of the alt too
+        self.friends = [SimpleNamespace(user=u) for u in (self.friend, self.other, self.main)]
+        for name, value in {"user": self.alt, "friends": self.friends}.items():
+            p = mock.patch.object(type(self.d.client), name, new_callable=mock.PropertyMock, return_value=value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.d.client.get_user = lambda uid: {FRIEND: self.friend, 4: self.other, ME: self.main}.get(uid)
+        self.fdm = SimpleNamespace(id=50, recipient=self.friend, fetch_message=mock.AsyncMock(side_effect=RuntimeError))
+        self.odm = SimpleNamespace(id=60, recipient=self.other)
+        self.friend.dm_channel, self.other.dm_channel = self.fdm, self.odm
+        self.d.client.get_channel = lambda cid: {50: self.fdm, 60: self.odm}.get(cid)
+        self.d.client._connection._get_message = lambda mid: None
+        self.d._state["contacted"] = [FRIEND, 4]
+
+    def state(self):
+        return json.loads(D.STATE_FILE.read_text())
+
+    async def test_mute_and_unmute_persist(self):
+        self.assertEqual(await self.d.cmd_mute("Friendly"), ("MUTED friend", D.OK, None))
+        self.assertEqual(self.state()["muted"], [FRIEND])
+        self.assertEqual((await self.d.cmd_mute(str(FRIEND)))[0], "ALREADY_MUTED friend")
+        self.assertEqual(self.make_daemon()._muted(), {FRIEND})  # survives a restart
+        self.assertEqual((await self.d.cmd_unmute("@friend"))[0], "UNMUTED friend")
+        self.assertEqual(self.state()["muted"], [])
+        self.assertEqual((await self.d.cmd_unmute("friend"))[0], "NOT_MUTED friend")
+
+    async def test_muting_doesnt_mark_contacted(self):
+        self.d._state["contacted"] = []
+        await self.d.cmd_mute("friend")
+        self.assertEqual(self.state().get("contacted"), [])
+
+    async def test_cant_mute_the_user_or_a_stranger(self):
+        for name in ("me", str(ME), "Me"):
+            out, code, _ = await self.d.cmd_mute(name)
+            self.assertIn("the user's own account", out)
+            self.assertEqual(code, D.ERROR)
+        out, code, _ = await self.d.cmd_mute("nobody")
+        self.assertTrue(out.startswith("ERROR: no single friend"), out)
+        self.assertNotIn("muted", self.state() if D.STATE_FILE.exists() else {})
+
+    async def test_unmute_someone_who_is_no_longer_a_friend(self):
+        await self.d.cmd_mute("friend")
+        self.friends.remove(self.friends[0])
+        self.assertEqual((await self.d.cmd_unmute("friend"))[0], "UNMUTED friend")
+
+    async def test_muted_friends_dm_voice_image_and_call_notice_are_dropped(self):
+        await self.d.cmd_mute("friend")
+        image = SimpleNamespace(filename="a.png", content_type="image/png", size=10, id=1, save=mock.AsyncMock())
+        call = dm_msg(203, self.friend, self.fdm, type_=discord.MessageType.call)
+        for msg in (
+            dm_msg(201, self.friend, self.fdm, "rude"),
+            dm_msg(202, self.friend, self.fdm, attachments=[image]),
+            call,
+        ):
+            await self.d.on_message(msg)
+        self.assertEqual(self.d.inbox, [])
+        image.save.assert_not_awaited()  # nothing downloaded
+
+    async def test_muted_friends_reaction_request_and_acceptance_are_dropped(self):
+        await self.d.cmd_mute("friend")
+        await self.dispatch(reaction(FRIEND, 50))
+        out, friend_ = discord.RelationshipType.outgoing_request, discord.RelationshipType.friend
+        await self.d.on_relationship_update(
+            SimpleNamespace(type=out, user=self.friend), SimpleNamespace(type=friend_, user=self.friend)
+        )
+        await self.d.on_relationship_add(SimpleNamespace(type=discord.RelationshipType.incoming_request, user=self.friend))
+        self.assertEqual(self.d.inbox, [])
+
+    async def test_others_are_unaffected(self):
+        await self.d.cmd_mute("friend")
+        await self.d.on_message(dm_msg(301, self.other, self.odm, "hi"))
+        await self.d.on_message(dm_msg(302, self.me, self.d.dm, "from the user"))
+        await self.dispatch(reaction(4, 60))
+        self.assertEqual([m["who"] for m in self.d.inbox], ["CALLEE other", "USER", "CALLEE other"])
+
+    async def test_a_dm_still_being_processed_when_muted_is_dropped(self):
+        async def slow_context(msg):
+            await asyncio.sleep(0.05)  # e.g. fetching the message it replies to
+            return ""
+
+        self.d._reply_context = slow_context
+        task = asyncio.create_task(self.d.on_message(dm_msg(501, self.friend, self.fdm, "one more")))
+        await asyncio.sleep(0.01)
+        await self.d.cmd_mute("friend")
+        await task
+        self.assertEqual(self.d.inbox, [])
+
+    async def test_a_reaction_still_being_processed_when_muted_is_dropped(self):
+        async def slow_fetch(mid):
+            await asyncio.sleep(0.05)
+            return dm_msg(mid, self.alt, self.fdm, "text")
+
+        self.fdm.fetch_message = mock.AsyncMock(side_effect=slow_fetch)
+        self.d.client.dispatch("raw_reaction_add", reaction(FRIEND, 50))
+        await asyncio.sleep(0.01)
+        await self.d.cmd_mute("friend")
+        await asyncio.sleep(0.1)
+        self.assertEqual(self.d.inbox, [])
+
+    async def test_muting_drops_their_unread_entries(self):
+        await self.d.on_message(dm_msg(401, self.friend, self.fdm, "queued before the mute"))
+        await self.d.on_message(dm_msg(402, self.other, self.odm, "someone else"))
+        await self.d._add_inbox(403, "the user", NOW)
+        await self.d.cmd_mute("friend")
+        self.assertEqual([m["id"] for m in self.d.inbox], [402, 403])
+
+    async def test_ask_and_replies_to_a_muted_friend_say_so(self):
+        await self.d.cmd_mute("friend")
+        self.d._send = mock.AsyncMock()
+        out, code, _ = await self.d.cmd_ask("Why?", timeout=5, to="friend")
+        self.assertIn("friend is muted", out)
+        self.assertEqual(code, D.ERROR)
+        self.d._send.assert_not_awaited()  # refused before anything was sent
+        out, code, _ = await self.d.cmd_replies(to="friend")
+        self.assertIn("friend is muted", out)
+        self.assertEqual(code, D.ERROR)
+
+    async def test_send_to_a_muted_friend_still_works(self):
+        await self.d.cmd_mute("friend")
+        self.d._send = mock.AsyncMock()
+        self.assertEqual(await self.d.cmd_send("Please stop.", to="friend"), ("SENT to friend", D.OK, None))
+        self.d._send.assert_awaited_once_with("Please stop.", None, self.fdm, None)
+
+    async def test_status_lists_muted_friends(self):
+        out, _, _ = await self.d.cmd_status()
+        self.assertNotIn("muted", out)
+        await self.d.cmd_mute("friend")
+        await self.d.cmd_mute("other")
+        out, _, _ = await self.d.cmd_status()
+        self.assertIn("muted: friend, other", out.splitlines())
 
 
 if __name__ == "__main__":

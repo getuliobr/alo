@@ -65,6 +65,8 @@ CALL_IDLE_HANGUP = 10 * 60  # hang up if Claude sends no call command for this l
 HANGUP_DEBOUNCE = 2.0  # the user must be out of the call this long before we call it a hang-up
 DM_CHUNK = 1900
 CONFIRM_ANSWERS = {"✅": "CONFIRMED", "❌": "DECLINED"}  # `ask --confirm`: put on the question in this order
+# `ask --choices`: regional indicators 🇦 … 🇹; 20 is Discord's cap on distinct reactions per message.
+CHOICE_LETTERS = [chr(0x1F1E6 + i) for i in range(20)]
 VOICE_MAX_CHARS = 1000  # `send --voice` is for short notes; longer text goes as a normal DM
 DELIVERED_KEEP = 500  # ids of recently delivered DMs remembered (in the state file) to drop repeats
 TURN_COMPLETE = 0.7  # Smart Turn probability above which a pause ends the user's turn
@@ -206,6 +208,8 @@ class Daemon:
                 await self._ingest(msg)
 
     async def on_message(self, msg):
+        if msg.author.id in self._muted():
+            return  # dropped before anything is read, downloaded or queued
         held = self.asking.get(msg.author.id)
         if held is not None and self._ask_reply(msg):
             held.append(msg)  # the `ask --to` waiting on them returns it; queueing it too would deliver it twice
@@ -225,6 +229,14 @@ class Daemon:
             self._state["contacted"] = sorted(self._contacted() | {user.id})
             self._save_state()
 
+    def _muted(self) -> set[int]:
+        """Friends whose DMs, reactions, call notices and requests are dropped (`alo mute`)."""
+        return set(self._state.get("muted") or [])
+
+    def _muted_name(self, uid: int) -> str:
+        user = self.client.get_user(uid)
+        return user.name if user is not None else str(uid)
+
     async def _ingest_other(self, msg):
         import discord
 
@@ -243,6 +255,8 @@ class Daemon:
             notes = [await self._save_image(att, msg.id) for att in msg.attachments]
             notes += await self._gif_previews(msg)
             text = " ".join([text] + notes).strip()
+        if msg.author.id in self._muted():
+            return  # muted while the reply context or an image was being fetched
         await self._add_inbox(msg.id, text or "[empty message]", msg.created_at, who=f"CALLEE {name}")
 
     async def _save_image(self, att, msg_id: int) -> str:
@@ -326,7 +340,7 @@ class Daemon:
         if rel.type == discord.RelationshipType.outgoing_request:
             self._mark_contacted(rel.user)
             return
-        if rel.type != discord.RelationshipType.incoming_request:
+        if rel.type != discord.RelationshipType.incoming_request or rel.user.id in self._muted():
             return
         seen = set(self._state.get("friend_requests_seen") or [])
         if rel.user.id in seen:
@@ -346,6 +360,8 @@ class Daemon:
         if old.type != discord.RelationshipType.outgoing_request or new.type != discord.RelationshipType.friend:
             return
         self._mark_contacted(new.user)
+        if new.user.id in self._muted():
+            return
         now = dt.datetime.now(dt.timezone.utc)
         await self._add_inbox(
             discord.utils.time_snowflake(now), "[accepted the alt's friend request]", now, who=f"CALLEE {new.user.name}"
@@ -365,7 +381,7 @@ class Daemon:
         (USER / CALLEE <name>), so a 👍 on a question answers an `ask`. The raw event also covers
         messages that aren't cached. The alt's own reactions, removals and other channels are ignored."""
         me = self.client.user
-        if payload.guild_id is not None or (me is not None and payload.user_id == me.id):
+        if payload.guild_id is not None or (me is not None and payload.user_id == me.id) or payload.user_id in self._muted():
             return
         if self.dm is not None and payload.channel_id == self.dm.id and payload.user_id == self.uid:
             channel, who = self.dm, "USER"
@@ -396,6 +412,8 @@ class Daemon:
         if msg is not None:
             text += f': "{self._snippet(msg)}"'
         reaction = {"message_id": payload.message_id, "emoji": emoji}  # what `ask --confirm` looks for
+        if payload.user_id in self._muted():
+            return  # muted while the message was being fetched
         await self._add_inbox(entry_id, text + "]", now, who=who, reaction=reaction)
 
     @staticmethod
@@ -935,6 +953,8 @@ class Daemon:
             user, dm = await self._target(to)
         except LookupError as e:
             return f"ERROR: {e}", ERROR, None
+        if user.id in self._muted():
+            return f"ERROR: {user.name} is muted, so their reply wouldn't be read. Use `send --to` to tell them something, or `alo unmute {user.name}` if the user wants their messages again", ERROR, None
         if user.id in self.asking:
             return f"ERROR: an `ask --to` is already waiting for {user.name}'s reply", ERROR, None
         sent = await self._send(text, files, dm, reply)
@@ -1059,6 +1079,8 @@ class Daemon:
             return f"ERROR: {e}", ERROR, None
         if user.id == self.uid:
             return "ERROR: use `alo inbox` for the user's own messages", ERROR, None
+        if user.id in self._muted():
+            return f"ERROR: {user.name} is muted, so their messages aren't read. `alo unmute {user.name}` if the user wants them again", ERROR, None
         recent = [m async for m in dm.history(limit=50)]  # newest first
         theirs = []
         for m in recent:
@@ -1086,11 +1108,19 @@ class Daemon:
         to: str | None = None,
         reply: str | None = None,
         confirm: bool = False,
+        choices: list[str] | None = None,
     ):
-        if confirm:
+        if confirm or choices is not None:
+            flag = "--confirm" if confirm else "--choices"
+            if confirm and choices is not None:
+                return "ERROR: --confirm and --choices don't go together", ERROR, None
             if to:
-                return "ERROR: --confirm is only for the user; ask friends in words with `ask --to`", ERROR, None
-            return await self._ask_confirm(text, timeout, files, reply)
+                return f"ERROR: {flag} is only for the user; ask friends in words with `ask --to`", ERROR, None
+            if not (text or "").strip():
+                return f"ERROR: {flag} needs the question as text", ERROR, None
+            if confirm:
+                return await self._ask_reactions(text, timeout, files, reply, CONFIRM_ANSWERS)
+            return await self._ask_choices(text, choices, timeout, files, reply)
         if to:
             return await self._ask_other(text, timeout, files, to, reply)
         try:
@@ -1102,43 +1132,61 @@ class Daemon:
             return f"SENT\nNO_REPLY (waited {timeout:.0f}s)", SILENCE, None
         return "SENT\n" + self._format_msgs(msgs, before_id=sent.id if sent else None), OK, self._commit_msgs(msgs)
 
-    async def _ask_confirm(self, text: str, timeout: float, files: list[str] | None, reply: str | None):
-        """`ask --confirm`: a yes/no question with ✅ and ❌ already on it. It ends when the user clicks
-        one of them on this message, or writes; their other reactions don't end it and stay queued.
-        Whatever happens, the alt's own ✅/❌ come off at the end, so only the user's choice stays."""
-        if not (text or "").strip():
-            return "ERROR: --confirm needs the question as text", ERROR, None
+    async def _ask_choices(self, text: str, choices: list[str], timeout: float, files: list[str] | None, reply: str | None):
+        """`ask --choices`: the question plus one `🇦 option` line per option, with 🇦 🇧 … on it."""
+        options = [" ".join(str(c).split()) for c in choices]
+        if not 2 <= len(options) <= len(CHOICE_LETTERS):
+            return f"ERROR: --choices takes 2 to {len(CHOICE_LETTERS)} options, not {len(options)}", ERROR, None
+        if not all(options):
+            return "ERROR: --choices got an empty option", ERROR, None
+        body = text.rstrip() + "\n" + "\n".join(f"{e} {o}" for e, o in zip(CHOICE_LETTERS, options))
+        if len(body) > DM_CHUNK:  # the letters must go on the one message that lists the options
+            return f"ERROR: the question and options are too long for one message ({len(body)} characters, max {DM_CHUNK})", ERROR, None
+        answers = {e: f"CHOICE {chr(ord('A') + i)}: {o}" for i, (e, o) in enumerate(zip(CHOICE_LETTERS, options))}
+        return await self._ask_reactions(body, timeout, files, reply, answers)
+
+    @staticmethod
+    def _bare_emoji(emoji: str) -> str:
+        """Without variation selectors: reaction events carry 🇦 and ✅ as bare code points."""
+        return emoji.replace("\ufe0f", "").replace("\ufe0e", "")
+
+    async def _ask_reactions(self, text: str, timeout: float, files: list[str] | None, reply: str | None, answers: dict[str, str]):
+        """`ask --confirm` / `--choices`: a question with the answer reactions already on it (`answers`
+        maps each emoji to the first output line). It ends when the user clicks one of them on this
+        message, or writes; their other reactions don't end it. Whatever happens, the alt's own
+        reactions come off at the end, so only the user's choice stays on the message."""
         # Own the user's entries for the whole run, not just the wait: adding and removing the
         # reactions are network awaits, and an open events stream must not take the answer meanwhile.
         # Released with no await before the reply goes out, like _wait_msgs.
         self.msg_waiters += 1
         try:
-            return await self._ask_confirm_owned(text, timeout, files, reply)
+            return await self._ask_reactions_owned(text, timeout, files, reply, answers)
         finally:
             self.msg_waiters -= 1
             async with self.inbox_cond:
                 self.inbox_cond.notify_all()
 
-    async def _ask_confirm_owned(self, text: str, timeout: float, files: list[str] | None, reply: str | None):
+    async def _ask_reactions_owned(self, text: str, timeout: float, files: list[str] | None, reply: str | None, answers: dict[str, str]):
         try:
             sent = await self._send(text, files, reply=reply)
         except LookupError as e:
             return f"ERROR: {e}", ERROR, None
         head, added = ["SENT"], []
         try:
-            for emoji in CONFIRM_ANSWERS:
+            for emoji in answers:
                 await sent.add_reaction(emoji)
                 added.append(emoji)
         except Exception as e:
-            log.warning("couldn't add the --confirm reactions", exc_info=True)
-            head.append(f"NOTE: couldn't put ✅/❌ on the question ({e}); the user can still answer in text")
+            log.warning("couldn't add the answer reactions", exc_info=True)
+            head.append(f"NOTE: couldn't put all of {'/'.join(answers)} on the question ({e}); the user can still answer in text")
+        by_emoji = {self._bare_emoji(e): v for e, v in answers.items()}
 
         def answer(m: dict) -> str | None:
             if m["who"] != "USER":
                 return None
             r = m.get("reaction")
             if r is not None:  # checked by message, not entry id: a reaction's id comes from this Mac's clock
-                return CONFIRM_ANSWERS.get(r["emoji"].replace("\ufe0f", "")) if r["message_id"] == sent.id else None
+                return by_emoji.get(self._bare_emoji(r["emoji"])) if r["message_id"] == sent.id else None
             return "ANSWERED_IN_TEXT" if m["id"] > sent.id else None
 
         try:
@@ -1148,7 +1196,7 @@ class Daemon:
                 try:
                     await sent.remove_reaction(emoji, self.client.user)
                 except Exception:
-                    log.warning("couldn't take the alt's %s off the --confirm question", emoji, exc_info=True)
+                    log.warning("couldn't take the alt's %s off the question", emoji, exc_info=True)
         verdicts = [v for v in map(answer, msgs) if v]  # msgs are in id (time) order: the last answer counts
         if not verdicts:
             return "\n".join(head + [f"NO_REPLY (waited {timeout:.0f}s)"]), SILENCE, None
@@ -1311,18 +1359,61 @@ class Daemon:
         """(user, dm) for `to` (a friend's username, display name or id), or the configured user."""
         if not to:
             return self.user, self.dm
-        needle = to.lower().lstrip("@")
-        matches = [
-            r.user
-            for r in self.client.friends
-            if needle in (str(r.user.id), r.user.name.lower(), (r.user.global_name or "").lower())
-        ]
-        if len(matches) != 1:
-            names = ", ".join(sorted(r.user.name for r in self.client.friends))
-            raise LookupError(f"no single friend of the alt matches {to!r} (friends: {names})")
-        user = matches[0]
+        user = self._find_friend(to)
         self._mark_contacted(user)
         return user, user.dm_channel or await user.create_dm()
+
+    def _find_friend(self, to: str, users=None):
+        """The one friend of the alt (or of `users`) matching a username, display name or id."""
+        needle = to.lower().strip().lstrip("@")
+        users = list(users) if users is not None else [r.user for r in self.client.friends]
+        matches = [
+            u for u in users
+            if needle in (str(u.id), u.name.lower(), (getattr(u, "global_name", None) or "").lower())
+        ]
+        if len(matches) != 1:
+            names = ", ".join(sorted(u.name for u in users))
+            raise LookupError(f"no single friend of the alt matches {to!r} (friends: {names})")
+        return matches[0]
+
+    async def cmd_mute(self, name: str):
+        """Stop a friend's DMs, reactions, call notices and requests from reaching Claude. Nothing
+        changes on Discord: no block, no unfriend, nothing they can see."""
+        try:
+            user = self._find_friend(name)  # not _target: muting isn't contacting them
+        except LookupError as e:
+            return f"ERROR: {e}", ERROR, None
+        if user.id == self.uid:
+            return "ERROR: that's the user's own account; it can't be muted", ERROR, None
+        if user.id in self._muted():
+            return f"ALREADY_MUTED {user.name}", OK, None
+        self._state["muted"] = sorted(self._muted() | {user.id})
+        self._save_state()
+        # What they sent that's still unread goes too.
+        labels = {f"CALLEE {user.name}", f"FRIEND_REQUEST {user.name}"}
+        self.inbox = [m for m in self.inbox if m["who"] not in labels]
+        return f"MUTED {user.name}", OK, None
+
+    async def cmd_unmute(self, name: str):
+        """Let a muted friend's messages through again (what they sent meanwhile isn't replayed)."""
+        muted = self._muted()
+        key = name.strip().lstrip("@")
+        if key.isdigit() and int(key) in muted:
+            uid = int(key)
+        else:
+            # Muted people who are no longer friends (or aren't cached) can still be unmuted by name.
+            known = {r.user.id: r.user for r in self.client.friends}
+            known.update({u.id: u for u in map(self.client.get_user, muted) if u is not None})
+            try:
+                uid = self._find_friend(name, known.values()).id
+            except LookupError as e:
+                return f"ERROR: {e}", ERROR, None
+        shown = self._muted_name(uid)
+        if uid not in muted:
+            return f"NOT_MUTED {shown}", OK, None
+        self._state["muted"] = sorted(muted - {uid})
+        self._save_state()
+        return f"UNMUTED {shown}", OK, None
 
     async def cmd_call(self, text: str, ring: float = 45, wait: float = 60, lang: str | None = None, to: str | None = None):
         from discord.ext.native_voice import VoiceClient
@@ -1457,6 +1548,7 @@ class Daemon:
         lines = [
             f"alt: {self.client.user} -> user: {self.user} ({self.uid})",
             f"daemon up {int(time.monotonic() - self.started_at)}s; unread DMs: {len(self.inbox)}",
+            *([f"muted: {', '.join(sorted(map(self._muted_name, self._muted())))}"] if self._muted() else []),
             f"speaking language: {self.lang or 'en (default)'}; tts: {self.speaker.engine}"
             + ("" if self.speaker.engine == "reverb" else f" (voice {voice_for(self.lang, self.cfg)})"),
             f"speech recognition: {self.stt.engine}; "
