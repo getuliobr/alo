@@ -294,7 +294,12 @@ class Daemon:
             try:
                 async with aiohttp.ClientSession() as http:
                     async with http.get(url, timeout=aiohttp.ClientTimeout(total=15)) as r:
-                        data = await r.content.read(IMAGE_MAX_BYTES + 1)
+                        data = bytearray()  # read(n) returns only what has arrived so far: loop to the end
+                        async for chunk in r.content.iter_chunked(65536):
+                            data += chunk
+                            if len(data) > IMAGE_MAX_BYTES:
+                                break
+                        data = bytes(data)
                 if len(data) > IMAGE_MAX_BYTES:
                     notes.append("[GIF preview over the size limit; skipped]")
                     continue
