@@ -38,6 +38,26 @@ ATTACH_DIR = STATE_DIR / "attachments"
 IMAGE_DIR = ATTACH_DIR / "images"  # friends' images and GIF previews: saved only to be looked at
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 IMAGE_MAX_BYTES = 10 * 2**20
+IMAGE_KEEP_SECONDS = 15 * 60  # long enough to look at it, then it's deleted
+
+
+def _image_dir() -> Path:
+    """The image folder, private to this macOS user (0700)."""
+    IMAGE_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(IMAGE_DIR, 0o700)
+    return IMAGE_DIR
+
+
+def _purge_images(max_age: float = IMAGE_KEEP_SECONDS) -> None:
+    if not IMAGE_DIR.exists():
+        return
+    cutoff = time.time() - max_age
+    for f in IMAGE_DIR.iterdir():
+        try:
+            if f.is_file() and f.stat().st_mtime < cutoff:
+                f.unlink()
+        except OSError:
+            pass
 GIF_LINK = re.compile(r"https?://(?:www\.)?(?:tenor\.com|giphy\.com|media\.giphy\.com)/\S+")
 
 IDLE_EXIT = 2 * 3600  # daemon exits after this long with no requests and no call
@@ -227,9 +247,8 @@ class Daemon:
             return f"[attachment {att.filename} ({att.content_type or 'unknown type'}), not downloaded: not an image]"
         if (att.size or 0) > IMAGE_MAX_BYTES:
             return f"[image {att.filename}, not downloaded: over {IMAGE_MAX_BYTES // 2**20} MB]"
-        path = IMAGE_DIR / f"{msg_id}_{att.id}{ext}"
+        path = _image_dir() / f"{msg_id}_{att.id}{ext}"
         try:
-            IMAGE_DIR.mkdir(parents=True, exist_ok=True)
             await att.save(path)
         except Exception as e:
             return f"[image {att.filename}: download failed: {e}]"
@@ -237,6 +256,7 @@ class Daemon:
 
     async def _checked_image(self, path: Path) -> str:
         """Keep the file only if its bytes really are an image; GIF/WebP also get a PNG first frame."""
+        os.chmod(path, 0o600)
         head = path.read_bytes()[:12]
         if not (head.startswith(b"\x89PNG") or head.startswith(b"\xff\xd8") or head.startswith(b"GIF8")
                 or (head[:4] == b"RIFF" and head[8:12] == b"WEBP")):
@@ -278,8 +298,7 @@ class Daemon:
                 if len(data) > IMAGE_MAX_BYTES:
                     notes.append("[GIF preview over the size limit; skipped]")
                     continue
-                IMAGE_DIR.mkdir(parents=True, exist_ok=True)
-                path = IMAGE_DIR / f"{msg.id}_preview{i}.img"
+                path = _image_dir() / f"{msg.id}_preview{i}.img"
                 path.write_bytes(data)
                 head = data[:12]
                 ext = ".png" if head.startswith(b"\x89PNG") else ".jpg" if head.startswith(b"\xff\xd8") else ".gif" if head.startswith(b"GIF8") else ".webp"
@@ -397,10 +416,14 @@ class Daemon:
     # -- background ticker ---------------------------------------------------------------------
 
     async def _ticker(self):
+        n = 0
         while not self.stopping.is_set():
             await asyncio.sleep(0.1)
+            n += 1
             try:
                 await self._tick()
+                if n % 300 == 0:  # every 30 s
+                    _purge_images()
             except Exception:
                 log.exception("ticker")
 
