@@ -1,4 +1,4 @@
-"""`callme setup`: store the alt account's token and pick which friend (your main account) to reach.
+"""`alo setup`: store the alt account's token and pick which friend (your main account) to reach.
 
 The token never goes through argv or the chat. It comes from a hidden prompt when run in a
 real terminal, or from the clipboard when run without a TTY (for example with `!` in Claude Code),
@@ -68,7 +68,7 @@ def run(user: str | None, debug: bool) -> None:
     token, from_clipboard = _read_token(cfg.get("token"))
     if not token:
         raise SystemExit(
-            "No token found. Copy the alt account's token to the clipboard and run `callme setup` again,\n"
+            "No token found. Copy the alt account's token to the clipboard and run `alo setup` again,\n"
             "or run it in a normal terminal to type it at a hidden prompt."
         )
     if not TOKEN_RE.match(token):
@@ -89,7 +89,7 @@ def run(user: str | None, debug: bool) -> None:
     if not friends:
         raise SystemExit(
             "The alt has no friends on Discord. Send a friend request between the alt and your main account,\n"
-            "accept it, then run `callme setup` again (the token is already saved)."
+            "accept it, then run `alo setup` again (the token is already saved)."
         )
 
     chosen = None
@@ -107,7 +107,7 @@ def run(user: str | None, debug: bool) -> None:
         print("Friends of the alt:")
         for fid, name, gname in friends:
             print(f"  {name:<24} {gname:<24} {fid}")
-        raise SystemExit("Run `callme setup --user <username or id>` to pick your main account.")
+        raise SystemExit("Run `alo setup --user <username or id>` to pick your main account.")
 
     cfg["user_id"] = chosen[0]
     cfg["user_name"] = chosen[1]

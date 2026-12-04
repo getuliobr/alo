@@ -9,5 +9,5 @@ These are original voice presets, made only from synthetic voices. No real perso
 | `mineiro_b` | An ElevenLabs Voice Design voice (synthetic, made from a text description: a man from Belo Horizonte with a mineiro accent), 11.6 s clip | — |
 | `custom_pt_3_fem` | Kokoro-82M blend, `pf_dora` 0.8 + `pm_alex` 0.2 | ~190–205 Hz |
 
-Use one with `callme voice custom_pt_1 [--lang pt|en] [--save]`, or with `"reverb_voices"` in the config.
+Use one with `alo voice custom_pt_1 [--lang pt|en] [--save]`, or with `"reverb_voices"` in the config.
 Setting the same preset for `pt` and `en` gives one voice that speaks both languages.

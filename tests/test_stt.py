@@ -1,6 +1,6 @@
 import unittest
 
-from callme.stt import guess_lang
+from alo.stt import guess_lang
 
 
 class GuessLangTest(unittest.TestCase):

@@ -1,4 +1,4 @@
-"""callme: reach the user on Discord (DMs and voice calls) through a selfbot on their alt account.
+"""alo: reach the user on Discord (DMs and voice calls) through a selfbot on their alt account.
 
 Exit codes: 0 ok / got a reply, 1 error, 2 no answer or declined, 3 hung up / not in a call,
 4 silence (no reply within the wait).
@@ -26,7 +26,7 @@ def _files(paths: list[str]) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(prog="callme", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = argparse.ArgumentParser(prog="alo", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--debug", action="store_true", help="verbose library logging (setup/test-call)")
     sub = p.add_subparsers(dest="cmd", required=True, metavar="command")
 
@@ -36,7 +36,7 @@ def main(argv: list[str] | None = None) -> int:
     t = sub.add_parser("test-call", help="standalone check: ring, talk, record a reply, play it back, hang up")
     t.add_argument("--ring", type=float, default=45)
     t.add_argument("--lang", choices=["en", "pt"], default="en")
-    t.add_argument("--diag", action="store_true", help="log every received packet and the DAVE state to ~/.cache/call-me")
+    t.add_argument("--diag", action="store_true", help="log every received packet and the DAVE state to ~/.cache/alo")
 
     c = sub.add_parser("call", help="ring the user, say TEXT when they answer, return what they say back")
     c.add_argument("text", help="opening line ('-' reads stdin)")

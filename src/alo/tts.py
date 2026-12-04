@@ -5,7 +5,7 @@ Engines:
   mlx-audio. Natural voices, Portuguese and English, about 0.2-0.5 s per sentence.
 - "say": macOS `say`. Always available; robotic.
 
-Pick with "tts" in ~/.config/call-me/config.json. Reverb voices come from "reverb_voices"
+Pick with "tts" in ~/.config/alo/config.json. Reverb voices come from "reverb_voices"
 ({"pt": "pt_male_standard", "en": "en_male_narrator_1"} by default; any preset name from
 software-mansion/Reverb-TTS voices/ that has been downloaded works). "pronounce" maps words to
 how they should be spelled for the voice, e.g. {"Getulio": "Getúlio"}.
@@ -22,17 +22,17 @@ import tempfile
 import threading
 from pathlib import Path
 
-from .common import BYTES_PER_SECOND, CHANNELS, SAMPLE_RATE, voice_for
+from .common import BYTES_PER_SECOND, CHANNELS, SAMPLE_RATE, STATE_DIR, voice_for
 
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
-log = logging.getLogger("callme.tts")
+log = logging.getLogger("alo.tts")
 
 REVERB_REPO = "nativ-community/Reverb-TTS-bf16"
 REVERB_VOICES_REPO = "software-mansion/Reverb-TTS"
 DEFAULT_REVERB_VOICES = {"pt": "pt_male_standard", "en": "en_male_narrator_1"}
-# Custom presets (e.g. custom_pt_1.json): the repo's voices/ folder, then ~/.cache/call-me/voices.
-LOCAL_VOICE_DIRS = [Path(__file__).resolve().parents[2] / "voices", Path.home() / ".cache" / "call-me" / "voices"]
+# Custom presets (e.g. custom_pt_1.json): the repo's voices/ folder, then STATE_DIR/voices.
+LOCAL_VOICE_DIRS = [Path(__file__).resolve().parents[2] / "voices", STATE_DIR / "voices"]
 
 _URL = re.compile(r"https?://\S+")
 _MARKDOWN = re.compile(r"[`*_#>|~]+")
@@ -69,7 +69,7 @@ def _lang2(lang: str | None) -> str:
 
 
 def _say(text: str, voice: str) -> bytes:
-    with tempfile.TemporaryDirectory(prefix="callme-tts-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="alo-tts-") as tmp:
         aiff = Path(tmp) / "speech.aiff"
         subprocess.run(["say", "-v", voice, "-o", str(aiff), "--", text], check=True)
         out = subprocess.run(
@@ -117,7 +117,7 @@ class Reverb:
 
     @staticmethod
     def _voice_file(name: str) -> Path:
-        """A preset by path, by name in ~/.cache/call-me/voices, or by name in the upstream repo."""
+        """A preset by path, by name in LOCAL_VOICE_DIRS, or by name in the upstream repo."""
         p = Path(name).expanduser()
         if p.suffix == ".json" and p.exists():
             return p

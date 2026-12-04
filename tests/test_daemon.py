@@ -1,5 +1,5 @@
 """Daemon logic that doesn't need Discord: inbox dedupe/order, ask/wait filtering, events stream,
-ask --to, hangup and call cleanup. No network, no models, nothing under ~/.cache/call-me."""
+ask --to, hangup and call cleanup. No network, no models, nothing under ~/.cache/alo."""
 
 import asyncio
 import datetime as dt
@@ -14,7 +14,7 @@ from unittest import mock
 
 import discord
 
-from callme import daemon as D
+from alo import daemon as D
 
 NOW = dt.datetime.now(dt.timezone.utc)
 ME, FRIEND = 1, 2

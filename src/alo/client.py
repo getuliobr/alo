@@ -37,7 +37,7 @@ def ensure_daemon() -> None:
     os.chmod(STATE_DIR, 0o700)
     with open(LOG, "a") as logf:
         proc = subprocess.Popen(
-            [sys.executable, "-m", "callme", "daemon"],
+            [sys.executable, "-m", "alo", "daemon"],
             stdin=subprocess.DEVNULL,
             stdout=logf,
             stderr=subprocess.STDOUT,
@@ -58,7 +58,7 @@ def ensure_daemon() -> None:
         tail = "\n".join(LOG.read_text().splitlines()[-15:])
     except OSError:
         pass
-    raise SystemExit(f"call-me daemon didn't come up. Last log lines ({LOG}):\n{tail}")
+    raise SystemExit(f"alo daemon didn't come up. Last log lines ({LOG}):\n{tail}")
 
 
 def request(req: dict, timeout: float) -> int:
@@ -78,7 +78,7 @@ def request(req: dict, timeout: float) -> int:
     finally:
         s.close()
     if not buf:
-        print("ERROR: the daemon closed the connection without answering (see ~/.cache/call-me/daemon.log)", file=sys.stderr)
+        print(f"ERROR: the daemon closed the connection without answering (see {LOG})", file=sys.stderr)
         return 1
     resp = json.loads(buf)
     if resp.get("out"):
@@ -111,5 +111,5 @@ def events() -> int:
         return 0
     finally:
         s.close()
-    print("EVENTS_STREAM_ENDED (daemon stopped; run `callme events` again)", flush=True)
+    print("EVENTS_STREAM_ENDED (daemon stopped; run `alo events` again)", flush=True)
     return 1

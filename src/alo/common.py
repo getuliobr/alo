@@ -8,9 +8,29 @@ import os
 import re
 from pathlib import Path
 
-CONFIG_DIR = Path(os.environ.get("CALLME_CONFIG_DIR", Path.home() / ".config" / "call-me"))
+
+def env(name: str, default: str | None = None) -> str | None:
+    """Environment setting `name`: ALO_<name>, else the old CALLME_<name>, else `default`."""
+    for prefix in ("ALO_", "CALLME_"):
+        value = os.environ.get(prefix + name)
+        if value:
+            return value
+    return default
+
+
+def _data_dir(name: str, new: Path, old: Path) -> Path:
+    """ALO_<name> / CALLME_<name> if set; else `new`, unless only the pre-rename `old` dir exists."""
+    override = env(name)
+    if override:
+        return Path(override)
+    if not new.exists() and old.exists():
+        return old
+    return new
+
+
+CONFIG_DIR = _data_dir("CONFIG_DIR", Path.home() / ".config" / "alo", Path.home() / ".config" / "call-me")
 CONFIG_FILE = CONFIG_DIR / "config.json"
-STATE_DIR = Path(os.environ.get("CALLME_STATE_DIR", Path.home() / ".cache" / "call-me"))
+STATE_DIR = _data_dir("STATE_DIR", Path.home() / ".cache" / "alo", Path.home() / ".cache" / "call-me")
 
 OPUS_PATHS = ("/opt/homebrew/lib/libopus.dylib", "/usr/local/lib/libopus.dylib")
 
@@ -43,7 +63,7 @@ def save_config(cfg: dict) -> None:
 def require_config() -> dict:
     cfg = load_config()
     if not cfg.get("token") or not cfg.get("user_id"):
-        raise SystemExit("call-me is not set up yet. Run: callme setup")
+        raise SystemExit("alo is not set up yet. Run: alo setup")
     return cfg
 
 

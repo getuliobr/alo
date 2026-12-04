@@ -1,8 +1,5 @@
 #!/bin/bash
-# Entry point for the call-me skill. Resolves symlinks so it works from ~/.claude/skills/call-me too.
+# Old name of the alo command, kept for now so existing `callme ...` commands keep working.
+# Resolves symlinks like ./alo does, then runs the alo wrapper next to it.
 DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
-if [ ! -x "$DIR/.venv/bin/python" ]; then
-  echo "call-me: no venv yet. Run: cd '$DIR' && uv sync --python 3.13" >&2
-  exit 1
-fi
-PYTHONPATH="$DIR/src" exec "$DIR/.venv/bin/python" -m callme "$@"
+exec "$DIR/alo" "$@"

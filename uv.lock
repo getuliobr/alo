@@ -96,6 +96,44 @@ wheels = [
 ]
 
 [[package]]
+name = "alo"
+version = "0.2.0"
+source = { virtual = "." }
+dependencies = [
+    { name = "davey" },
+    { name = "discord-native-voice" },
+    { name = "discord-py-self", extra = ["voice"] },
+]
+
+[package.optional-dependencies]
+fast = [
+    { name = "mlx-audio" },
+    { name = "onnxruntime" },
+    { name = "parakeet-mlx" },
+    { name = "silero-vad-lite" },
+    { name = "verbalis" },
+]
+stt = [
+    { name = "mlx-whisper" },
+    { name = "numpy" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "davey", specifier = ">=0.1.6,<0.2" },
+    { name = "discord-native-voice", specifier = ">=0.1.1" },
+    { name = "discord-py-self", extras = ["voice"], git = "https://github.com/dolfies/discord.py-self" },
+    { name = "mlx-audio", marker = "extra == 'fast'", specifier = ">=0.6.9" },
+    { name = "mlx-whisper", marker = "extra == 'stt'" },
+    { name = "numpy", marker = "extra == 'stt'" },
+    { name = "onnxruntime", marker = "extra == 'fast'" },
+    { name = "parakeet-mlx", marker = "extra == 'fast'", specifier = ">=0.8.0" },
+    { name = "silero-vad-lite", marker = "extra == 'fast'" },
+    { name = "verbalis", marker = "extra == 'fast'" },
+]
+provides-extras = ["stt", "fast"]
+
+[[package]]
 name = "annotated-doc"
 version = "0.0.7"
 source = { registry = "https://pypi.org/simple" }
@@ -174,44 +212,6 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/28/2b/0372842877016641db8fc54d5c88596b542eec2f8f6c20a36fb6612bf9ee/audioop_lts-0.2.2-cp313-cp313t-win_amd64.whl", hash = "sha256:9191d68659eda01e448188f60364c7763a7ca6653ed3f87ebb165822153a8547", size = 30942, upload-time = "2025-08-05T16:42:56.674Z" },
     { url = "https://files.pythonhosted.org/packages/ee/ca/baf2b9cc7e96c179bb4a54f30fcd83e6ecb340031bde68f486403f943768/audioop_lts-0.2.2-cp313-cp313t-win_arm64.whl", hash = "sha256:c174e322bb5783c099aaf87faeb240c8d210686b04bd61dfd05a8e5a83d88969", size = 24603, upload-time = "2025-08-05T16:42:57.571Z" },
 ]
-
-[[package]]
-name = "call-me"
-version = "0.2.0"
-source = { virtual = "." }
-dependencies = [
-    { name = "davey" },
-    { name = "discord-native-voice" },
-    { name = "discord-py-self", extra = ["voice"] },
-]
-
-[package.optional-dependencies]
-fast = [
-    { name = "mlx-audio" },
-    { name = "onnxruntime" },
-    { name = "parakeet-mlx" },
-    { name = "silero-vad-lite" },
-    { name = "verbalis" },
-]
-stt = [
-    { name = "mlx-whisper" },
-    { name = "numpy" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "davey", specifier = ">=0.1.6,<0.2" },
-    { name = "discord-native-voice", specifier = ">=0.1.1" },
-    { name = "discord-py-self", extras = ["voice"], git = "https://github.com/dolfies/discord.py-self" },
-    { name = "mlx-audio", marker = "extra == 'fast'", specifier = ">=0.6.9" },
-    { name = "mlx-whisper", marker = "extra == 'stt'" },
-    { name = "numpy", marker = "extra == 'stt'" },
-    { name = "onnxruntime", marker = "extra == 'fast'" },
-    { name = "parakeet-mlx", marker = "extra == 'fast'", specifier = ">=0.8.0" },
-    { name = "silero-vad-lite", marker = "extra == 'fast'" },
-    { name = "verbalis", marker = "extra == 'fast'" },
-]
-provides-extras = ["stt", "fast"]
 
 [[package]]
 name = "certifi"

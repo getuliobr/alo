@@ -7,7 +7,7 @@ Engines:
 - "whisper": Whisper large-v3-turbo through mlx-whisper. Slower (~0.75 s per turn), reports
   the language.
 
-Pick with CALLME_STT=parakeet|whisper; otherwise the first one in the Hugging Face cache wins.
+Pick with ALO_STT=parakeet|whisper; otherwise the first one in the Hugging Face cache wins.
 Models load on first use and stay loaded. Everything runs on the shared MLX worker thread
 (mlx_worker), which TTS uses too.
 
@@ -22,11 +22,12 @@ import re
 import subprocess
 
 from . import mlx_worker
+from .common import env
 
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
-WHISPER_MODEL = os.environ.get("CALLME_WHISPER_MODEL", "mlx-community/whisper-large-v3-turbo")
-PARAKEET_MODEL = os.environ.get("CALLME_PARAKEET_MODEL", "mlx-community/parakeet-tdt-0.6b-v3")
+WHISPER_MODEL = env("WHISPER_MODEL", "mlx-community/whisper-large-v3-turbo")
+PARAKEET_MODEL = env("PARAKEET_MODEL", "mlx-community/parakeet-tdt-0.6b-v3")
 SR = 16_000
 
 # Subtitle credits Whisper invents from noise.
@@ -93,9 +94,9 @@ def _cached(repo: str) -> bool:
 
 
 def default_engine() -> str:
-    env = os.environ.get("CALLME_STT")
-    if env in ("parakeet", "whisper"):
-        return env
+    engine = env("STT")
+    if engine in ("parakeet", "whisper"):
+        return engine
     if _cached(PARAKEET_MODEL):
         return "parakeet"
     return "whisper"

@@ -3,8 +3,8 @@ import tempfile
 import unittest
 from unittest import mock
 
-from callme import __main__ as cli
-from callme import client
+from alo import __main__ as cli
+from alo import client
 
 
 class FilePathsTest(unittest.TestCase):

@@ -1,7 +1,7 @@
 [project]
-name = "call-me"
+name = "alo"
 version = "0.2.0"
-description = "Claude Code skill: reach the user on Discord (DMs and voice calls) through a selfbot on their alt account"
+description = "Alô, a Claude Code skill: reach the user on Discord (DMs and voice calls) through a selfbot on their alt account"
 requires-python = ">=3.12,<3.14"
 dependencies = [
     "discord.py-self[voice] @ git+https://github.com/dolfies/discord.py-self",

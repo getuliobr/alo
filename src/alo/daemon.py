@@ -1,7 +1,7 @@
-"""The call-me daemon.
+"""The alo daemon.
 
 Stays logged in on the alt account, owns the Discord connection and any active call, keeps an
-inbox of the user's DMs, and serves `callme` CLI requests over a Unix socket in ~/.cache/call-me.
+inbox of the user's DMs, and serves `alo` CLI requests over a Unix socket in ~/.cache/alo.
 Started on demand by the CLI; exits after a couple of idle hours.
 """
 
@@ -76,7 +76,7 @@ FILLERS = {"pt": ["Hmm.", "Uhum.", "Hum, tá."], "en": ["Hmm.", "Mm-hmm.", "Okay
 # Exit codes the CLI passes through.
 OK, ERROR, NO_ANSWER, HUNG_UP, SILENCE = 0, 1, 2, 3, 4
 
-log = logging.getLogger("callme")
+log = logging.getLogger("alo")
 
 
 def _hhmm(ts: dt.datetime | None = None) -> str:
@@ -136,7 +136,7 @@ class Daemon:
         self.last_message_at = 0.0
         self.lang: str | None = cfg.get("lang")
         self.active_requests = 0
-        self.event_streams = 0  # open `callme events` streams; not requests, so they don't block idle exit
+        self.event_streams = 0  # open `alo events` streams; not requests, so they don't block idle exit
         self.msg_waiters = 0  # ask/wait calls in progress; the events stream leaves the user's messages to them
         self.asking: dict[int, list] = {}  # friend id -> their DMs held for the `ask --to` waiting on them
         self._ingesting: set[int] = set()  # ids of the user's DMs still downloading/transcribing
@@ -228,7 +228,7 @@ class Daemon:
             if msg.call is not None and msg.call.ended_timestamp is not None:
                 text = "[called the alt on Discord (missed call)]"
             else:
-                text = f'[is calling the alt on Discord right now. `callme call "..." --to {name}` joins the call]'
+                text = f'[is calling the alt on Discord right now. `alo call "..." --to {name}` joins the call]'
         else:
             text = msg.content or ""
             reply = await self._reply_context(msg)
@@ -378,7 +378,7 @@ class Daemon:
             if ended:
                 text = "[called you on Discord (missed call)]"
             else:
-                text = '[is calling you on Discord right now. `callme call "..."` joins the call]'
+                text = '[is calling you on Discord right now. `alo call "..."` joins the call]'
             await self._add_inbox(msg.id, text, msg.created_at)
             return
         reply = await self._reply_context(msg)
@@ -722,7 +722,7 @@ class Daemon:
         return [m for m in self.inbox if m["who"] == "USER" or callee]
 
     async def _stream_events(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
-        """`callme events`: push one line per DM / incoming call as it arrives, for Claude Code's Monitor.
+        """`alo events`: push one line per DM / incoming call as it arrives, for Claude Code's Monitor.
 
         Each message is marked read once written. While an ask/wait is in progress, the user's
         messages are left for it instead, so the same message is never delivered twice; CALLEE
@@ -889,7 +889,7 @@ class Daemon:
         except LookupError as e:
             return f"ERROR: {e}", ERROR, None
         if user.id == self.uid:
-            return "ERROR: use `callme inbox` for the user's own messages", ERROR, None
+            return "ERROR: use `alo inbox` for the user's own messages", ERROR, None
         recent = [m async for m in dm.history(limit=50)]  # newest first
         theirs = []
         for m in recent:
@@ -1101,7 +1101,7 @@ class Daemon:
             return f"ERROR: {e}", ERROR, None
         async with self.call_lock:
             if self._live_call():
-                return "ERROR: already in a call; use `callme say`", ERROR, None
+                return "ERROR: already in a call; use `alo say`", ERROR, None
             for vc in list(self.client.voice_clients):
                 try:
                     await vc.disconnect(force=True)
@@ -1126,7 +1126,7 @@ class Daemon:
                 pcm = await render
             except BaseException:
                 # Don't leave a half-set-up call behind: a live self.call would make every later
-                # `callme call` fail with "already in a call".
+                # `alo call` fail with "already in a call".
                 render.cancel()
                 if call is not None:
                     await self._end_call(call, "failed to start")
@@ -1163,7 +1163,7 @@ class Daemon:
         async with self.call_lock:
             call = self._live_call()
             if not call:
-                return "NOT_IN_CALL (the call has ended; use `callme call` to ring again)", HUNG_UP, None
+                return "NOT_IN_CALL (the call has ended; use `alo call` to ring again)", HUNG_UP, None
             t_cmd = since = time.monotonic()
             spoke = asyncio.create_task(self._speak_text(call, text, lang))
             while not spoke.done() and (call.first_audio or 0) < t_cmd:
@@ -1278,7 +1278,7 @@ def run() -> int:
             break
         except BlockingIOError:
             if SOCK.exists() or time.monotonic() > deadline:
-                print("call-me daemon already running")
+                print("alo daemon already running")
                 return 0
             time.sleep(0.25)
     lock.write(str(os.getpid()))
@@ -1294,6 +1294,6 @@ def run() -> int:
     try:
         asyncio.run(Daemon(cfg).main())
     except Exception:
-        logging.getLogger("callme").error("daemon crashed:\n%s", traceback.format_exc())
+        logging.getLogger("alo").error("daemon crashed:\n%s", traceback.format_exc())
         return 1
     return 0

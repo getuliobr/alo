@@ -1,7 +1,7 @@
-"""`callme test-call`: one-shot end-to-end check of ringing, speaking and hearing over a DM call.
+"""`alo test-call`: one-shot end-to-end check of ringing, speaking and hearing over a DM call.
 
 Rings the main account from the alt, says a line, records what you say back (until you pause),
-plays it back to you, hangs up. Saves the recording and a packet log under ~/.cache/call-me/.
+plays it back to you, hangs up. Saves the recording and a packet log under ~/.cache/alo/.
 """
 
 from __future__ import annotations
