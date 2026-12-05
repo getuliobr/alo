@@ -100,6 +100,25 @@ class AskConfirmTest(unittest.TestCase):
         self.assertNotIn("choices", self.request.call_args[0][0])
 
 
+class HistoryCliTest(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(client, "request", return_value=0)  # never reach the real daemon
+        self.request = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_default_and_n(self):
+        cli.main(["history"])
+        self.assertEqual(self.request.call_args[0], ({"cmd": "history", "limit": 20}, 60))
+        cli.main(["history", "-n", "50"])
+        self.assertEqual(self.request.call_args[0][0], {"cmd": "history", "limit": 50})
+
+    def test_no_to(self):
+        # The user's DM only: a friend's older history stays unread.
+        with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+            cli.main(["history", "--to", "friend"])
+        self.request.assert_not_called()
+
+
 class MuteCliTest(unittest.TestCase):
     def setUp(self):
         patcher = mock.patch.object(client, "request", return_value=0)  # never reach the real daemon

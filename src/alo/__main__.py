@@ -62,7 +62,7 @@ def main(argv: list[str] | None = None) -> int:
     se.add_argument("text", help="message ('-' reads stdin)")
     se.add_argument("--file", action="append", default=[], help="attach a file (repeatable)")
     se.add_argument("--to", help="DM another friend of the alt instead of the user")
-    se.add_argument("--reply", help="reply to a message: the #id shown in events/inbox output (e.g. 4821) or 'last'")
+    se.add_argument("--reply", help="reply to a message: the #id shown in events/inbox/history output (e.g. 4821) or 'last'")
     se.add_argument("--voice", action="store_true", help="send TEXT as a Discord voice message, spoken in the call voice (short messages)")
 
     a = sub.add_parser("ask", help="send a DM and wait for the user's reply")
@@ -70,7 +70,7 @@ def main(argv: list[str] | None = None) -> int:
     a.add_argument("--timeout", type=float, default=540, help=f"seconds to wait (default 540, max {MAX_WAIT})")
     a.add_argument("--file", action="append", default=[])
     a.add_argument("--to", help="ask another friend of the alt; their reply is labelled CALLEE")
-    a.add_argument("--reply", help="reply to a message: the #id shown in events/inbox output (e.g. 4821) or 'last'")
+    a.add_argument("--reply", help="reply to a message: the #id shown in events/inbox/history output (e.g. 4821) or 'last'")
     a.add_argument("--confirm", action="store_true", help="yes/no question: put ✅ and ❌ on it for the user to click (not with --to)")
     a.add_argument(
         "--choices", nargs="+", metavar="OPTION",
@@ -81,6 +81,8 @@ def main(argv: list[str] | None = None) -> int:
     w.add_argument("--timeout", type=float, default=540)
 
     sub.add_parser("inbox", help="print unread DMs from the user without waiting")
+    hi = sub.add_parser("history", help="read-only: the last messages of the DM with the user, both sides, oldest first")
+    hi.add_argument("-n", "--limit", type=int, default=20, help="how many (default 20, max 100)")
     vo = sub.add_parser("voice", help="show or switch the Reverb voice (preset name or .json path)")
     vo.add_argument("name", nargs="?", help="e.g. pt_male_standard, custom_pt_1, or a path")
     vo.add_argument("--lang", help="pt or en (default: the current language)")
@@ -103,7 +105,7 @@ def main(argv: list[str] | None = None) -> int:
     av = sub.add_parser("avatar", help="set the alt account's profile picture")
     av.add_argument("path", help="PNG or JPEG file")
     rc = sub.add_parser("react", help="react with an emoji to a message")
-    rc.add_argument("message", help="the digits after '#' in an events/inbox line (e.g. 4821), a full message id, or 'last'")
+    rc.add_argument("message", help="the digits after '#' in an events/inbox/history line (e.g. 4821), a full message id, or 'last'")
     rc.add_argument("emoji", help="a unicode emoji, e.g. 👍")
     rc.add_argument("--to", help="react in a friend's DM instead of the user's")
     rc.add_argument("--remove", action="store_true", help="take the alt's reaction off instead")
@@ -139,6 +141,8 @@ def main(argv: list[str] | None = None) -> int:
         return client.request({"cmd": "status"}, 15)
     if cmd == "inbox":
         return client.request({"cmd": "inbox"}, 15)
+    if cmd == "history":
+        return client.request({"cmd": "history", "limit": args.limit}, 60)  # the daemon clamps it to 1-100
     if cmd == "events":
         return client.events()
     if cmd == "send":

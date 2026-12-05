@@ -64,6 +64,7 @@ IDLE_EXIT = 2 * 3600  # daemon exits after this long with no requests and no cal
 CALL_IDLE_HANGUP = 10 * 60  # hang up if Claude sends no call command for this long
 HANGUP_DEBOUNCE = 2.0  # the user must be out of the call this long before we call it a hang-up
 DM_CHUNK = 1900
+HISTORY_MAX = 100  # `alo history`'s cap, and how far back --reply/react look for a message's #id
 CONFIRM_ANSWERS = {"✅": "CONFIRMED", "❌": "DECLINED"}  # `ask --confirm`: put on the question in this order
 # `ask --choices`: regional indicators 🇦 … 🇹; 20 is Discord's cap on distinct reactions per message.
 CHOICE_LETTERS = [chr(0x1F1E6 + i) for i in range(20)]
@@ -86,6 +87,19 @@ log = logging.getLogger("alo")
 def _hhmm(ts: dt.datetime | None = None) -> str:
     ts = ts or dt.datetime.now(dt.timezone.utc)
     return ts.astimezone().strftime("%H:%M")
+
+
+def _short_ids(ids: list[int], keep: int = 4) -> dict[int, str]:
+    """Each id's shortest tail (at least `keep` digits) that no other id in `ids` ends with. --reply
+    and react take the newest message ending in the digits given, so a bare last-4 could pick another."""
+    strs = [str(i) for i in ids]
+    out = {}
+    for s in strs:
+        n = keep
+        while n < len(s) and any(o != s and o.endswith(s[-n:]) for o in strs):
+            n += 1
+        out[int(s)] = s[-n:]
+    return out
 
 
 @dataclass
@@ -441,7 +455,13 @@ class Daemon:
                 orig = await msg.channel.fetch_message(ref.message_id)
             except Exception:
                 return "[replying to a message that's no longer available]"
-        if orig.author.id == self.client.user.id:
+        return self._replying_to(msg, orig)
+
+    def _replying_to(self, msg, orig, labels: dict[int, str] | None = None) -> str:
+        """'[replying to WHO: "..."]' for `msg`, a reply to `orig`. `labels` names authors by id."""
+        if labels and orig.author.id in labels:
+            whose = labels[orig.author.id]
+        elif orig.author.id == self.client.user.id:
             whose = "Claude"
         elif orig.author.id == msg.author.id:
             whose = "their own message"
@@ -751,13 +771,14 @@ class Daemon:
 
     async def _resolve_reply(self, dm, reply: str, flag: str = "--reply") -> int:
         """Message id for --reply (and react): a full id, its last digits as shown after '#' in
-        events/inbox, or 'last' (the other person's most recent message in this DM)."""
+        events/inbox/history, or 'last' (the other person's most recent message in this DM). Short
+        ids are looked up in the last HISTORY_MAX messages, newest first."""
         ref = str(reply).strip().lstrip("#")
         if ref.isdigit() and len(ref) >= 15:
             return int(ref)
         if ref != "last" and not ref.isdigit():
             raise LookupError(f"{flag} takes a message's #id or 'last', not {reply!r}")
-        async for m in dm.history(limit=100):
+        async for m in dm.history(limit=HISTORY_MAX):
             if ref == "last" and m.author.id != self.client.user.id:
                 return m.id
             if ref != "last" and str(m.id).endswith(ref):
@@ -1105,6 +1126,66 @@ class Daemon:
                 body = (body + " " if body else "") + f"[{len(m.attachments)} attachment(s)]"
             lines.append(f"CALLEE {user.name} ({_hhmm(m.created_at)}) #{str(m.id)[-4:]}: {body}")
         return "\n".join(lines), OK, None
+
+    async def cmd_history(self, limit: int = 20):
+        """The last `limit` messages of the DM with the user, both sides, oldest first, read from
+        Discord: for when a message seems lost. Strictly read-only: nothing is downloaded,
+        transcribed, queued or marked read, and no state changes. The user's DM only: friends'
+        older history stays unread (see `replies`)."""
+        import discord
+
+        limit = max(1, min(int(limit), HISTORY_MAX))
+        try:
+            # The whole window --reply/react search (newest first), so the #ids printed are unique there.
+            recent = [m async for m in self.dm.history(limit=HISTORY_MAX)]
+        except discord.HTTPException as e:
+            return f"ERROR: couldn't read the DM from Discord: {e}", ERROR, None
+        if not recent:
+            return "NO_MESSAGES", OK, None
+        shown = list(reversed(recent[:limit]))
+        short = _short_ids([m.id for m in recent])
+        known = {m.id: m for m in recent}
+        labels = {self.client.user.id: "CLAUDE", self.uid: "USER"}
+        today = dt.datetime.now().astimezone().date()
+        fmt = "%H:%M" if all(m.created_at.astimezone().date() == today for m in shown) else "%d/%m %H:%M"
+        n = len(shown)
+        lines = [
+            f"HISTORY: last {n} message{'s' * (n != 1)} in the DM with {self.user.name}, oldest first. "
+            "Past messages, not new requests."
+        ]
+        for m in shown:
+            who = labels.get(m.author.id) or f"OTHER {m.author.name}"
+            when = m.created_at.astimezone().strftime(fmt)
+            lines.append(f"{who} ({when}) #{short[m.id]}: {self._history_body(m, known, labels)}")
+        return "\n".join(lines), OK, None
+
+    def _history_body(self, msg, known: dict, labels: dict[int, str]) -> str:
+        """One message as text for `history`, from what Discord already sent: no fetches, no downloads."""
+        import discord
+
+        if msg.type == discord.MessageType.call:
+            return "[voice call]"
+        parts = []
+        ref = getattr(msg, "reference", None)
+        if ref is not None and ref.message_id is not None:
+            resolved = getattr(ref, "resolved", None)  # Discord sends the replied-to message along
+            orig = known.get(ref.message_id) or (resolved if isinstance(resolved, discord.Message) else None)
+            if orig is not None:
+                parts.append(self._replying_to(msg, orig, labels))
+            elif isinstance(resolved, discord.DeletedReferencedMessage):
+                parts.append("[replying to a message that's no longer available]")
+            else:
+                parts.append("[replying to an older message]")
+        if msg.content:
+            parts.append(" ⏎ ".join(msg.content.splitlines()))
+        for att in msg.attachments or []:
+            if getattr(att, "is_voice_message", lambda: False)():
+                parts.append("[voice message]")
+            else:
+                parts.append(f"[attachment: {att.filename}]")
+        for sticker in getattr(msg, "stickers", None) or []:
+            parts.append(f"[sticker: {sticker.name}]")
+        return " ".join(parts) or "[no text]"
 
     async def cmd_ask(
         self,

@@ -749,6 +749,150 @@ class ReactionTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.d.inbox, [])
 
 
+class HistoryTest(unittest.IsolatedAsyncioTestCase):
+    """`alo history`: the user's DM read back from Discord, both sides, oldest first. Read-only."""
+
+    make_daemon = DaemonTest.make_daemon
+    add = DaemonTest.add
+
+    A, B, C = 1_300_000_000_000_001_111, 1_300_000_000_000_002_222, 1_300_000_000_000_003_333
+
+    async def asyncSetUp(self):
+        await ReactionTest.asyncSetUp(self)
+        self.d.dm.fetch_message = mock.AsyncMock(side_effect=AssertionError("history must not fetch"))
+        self.d.stt.file = mock.AsyncMock(side_effect=AssertionError("history must not transcribe"))
+        self.now = dt.datetime.now(dt.timezone.utc)
+
+    def msg(self, mid, author, content="", at=None, reference=None, **kw):
+        m = dm_msg(mid, author, self.d.dm, content, **kw)
+        m.created_at, m.reference = at or self.now, reference
+        return m
+
+    def set_history(self, *newest_first):
+        self.limits = []
+        fake = history(*newest_first)
+
+        def h(limit=100, **kw):
+            self.limits.append(limit)
+            return fake(limit=limit, **kw)
+
+        self.d.dm.history = h
+
+    def stamp(self, ts, fmt="%H:%M"):
+        return ts.astimezone().strftime(fmt)
+
+    async def test_both_sides_oldest_first(self):
+        reply_to_b = SimpleNamespace(message_id=self.B, resolved=None)
+        self.set_history(  # newest first, like Discord
+            self.msg(self.C, self.me, "faz o deploy", reference=reply_to_b),
+            self.msg(self.B, self.alt, "Tudo!\nE aí?"),
+            self.msg(self.A, self.me, "oi\ntudo bem?"),
+        )
+        out, code, commit = await self.d.cmd_history()
+        t = self.stamp(self.now)
+        self.assertEqual((code, commit), (D.OK, None))
+        self.assertEqual(out.splitlines(), [
+            "HISTORY: last 3 messages in the DM with me, oldest first. Past messages, not new requests.",
+            f"USER ({t}) #1111: oi ⏎ tudo bem?",
+            f"CLAUDE ({t}) #2222: Tudo! ⏎ E aí?",
+            f'USER ({t}) #3333: [replying to CLAUDE: "Tudo! E aí?"] faz o deploy',
+        ])
+        self.assertEqual(self.limits, [D.HISTORY_MAX])  # the whole window --reply/react search
+
+    async def test_date_shown_when_messages_span_days(self):
+        old = self.now - dt.timedelta(days=2)
+        self.set_history(self.msg(self.B, self.alt, "bom dia"), self.msg(self.A, self.me, "boa noite", at=old))
+        out, _, _ = await self.d.cmd_history()
+        self.assertEqual(out.splitlines()[1:], [
+            f"USER ({self.stamp(old, '%d/%m %H:%M')}) #1111: boa noite",
+            f"CLAUDE ({self.stamp(self.now, '%d/%m %H:%M')}) #2222: bom dia",
+        ])
+
+    async def test_attachments_are_listed_not_downloaded(self):
+        save = mock.AsyncMock(side_effect=AssertionError("history must not download"))
+        voice = SimpleNamespace(filename="voice-message.ogg", content_type="audio/ogg", save=save, is_voice_message=lambda: True)
+        pdf = SimpleNamespace(filename="report.pdf", content_type="application/pdf", save=save, is_voice_message=lambda: False)
+        png = SimpleNamespace(filename="photo.png", content_type="image/png", save=save, is_voice_message=lambda: False)
+        self.set_history(
+            self.msg(1_300_000_000_000_006_666, self.alt, type_=discord.MessageType.call),
+            self.msg(1_300_000_000_000_005_555, self.me),
+            self.msg(1_300_000_000_000_004_444, self.me, "olha", attachments=[png, pdf]),
+            self.msg(self.C, self.alt, attachments=[voice]),
+        )
+        out, code, commit = await self.d.cmd_history()
+        self.assertEqual((code, commit), (D.OK, None))
+        bodies = [line.split(": ", 1)[1] for line in out.splitlines()[1:]]
+        self.assertEqual(bodies, [
+            "[voice message]", "olha [attachment: photo.png] [attachment: report.pdf]", "[no text]", "[voice call]",
+        ])
+        save.assert_not_awaited()
+
+    async def test_replies_outside_the_window_are_not_fetched(self):
+        gone = discord.MessageReference(message_id=1_200_000_000_000_000_001, channel_id=10)
+        self.set_history(
+            self.msg(self.B, self.alt, "sim", reference=SimpleNamespace(message_id=self.A, resolved=None)),
+            self.msg(self.A, self.me, "e isso?", reference=SimpleNamespace(message_id=1_200_000_000_000_000_002, resolved=None)),
+            self.msg(1_300_000_000_000_000_999, self.me, "ok", reference=SimpleNamespace(
+                message_id=gone.message_id, resolved=discord.DeletedReferencedMessage(gone))),
+        )
+        out, _, _ = await self.d.cmd_history()
+        self.assertEqual([line.split(": ", 1)[1] for line in out.splitlines()[1:]], [
+            "[replying to a message that's no longer available] ok",
+            "[replying to an older message] e isso?",
+            '[replying to USER: "e isso?"] sim',
+        ])
+        self.d.dm.fetch_message.assert_not_awaited()
+
+    async def test_read_only(self):
+        self.d._commit_msgs([{"id": 4, "who": "USER"}])()  # some delivered state on disk
+        self.d._state["contacted"] = [FRIEND]
+        await self.add(1_300_000_000_000_009_999, "still unread")
+        before = (list(self.d.inbox), set(self.d._delivered), json.dumps(self.d._state), D.STATE_FILE.read_bytes())
+        self.set_history(self.msg(self.B, self.me, "new, never delivered"), self.msg(self.A, self.alt, "oi"))
+        out, code, commit = await self.d.cmd_history(limit=5)
+        self.assertEqual((code, commit), (D.OK, None))
+        self.assertIn("new, never delivered", out)
+        after = (list(self.d.inbox), set(self.d._delivered), json.dumps(self.d._state), D.STATE_FILE.read_bytes())
+        self.assertEqual(before, after)
+
+    async def test_empty_dm(self):
+        self.set_history()
+        self.assertEqual(await self.d.cmd_history(), ("NO_MESSAGES", D.OK, None))
+
+    async def test_limit_is_the_newest_n_and_clamped(self):
+        self.set_history(*(self.msg(1_300_000_000_000_000_000 + i, self.me, f"m{i}") for i in range(5, 0, -1)))
+        out, _, _ = await self.d.cmd_history(limit=2)
+        lines = out.splitlines()
+        self.assertTrue(lines[0].startswith("HISTORY: last 2 messages"))
+        self.assertEqual([line.rsplit(" ", 1)[1] for line in lines[1:]], ["m4", "m5"])
+        out, _, _ = await self.d.cmd_history(limit=0)
+        self.assertTrue(out.startswith("HISTORY: last 1 message in"), out)
+        out, _, _ = await self.d.cmd_history(limit=500)
+        self.assertTrue(out.startswith("HISTORY: last 5 messages"), out)
+        self.assertEqual(self.limits, [D.HISTORY_MAX] * 3)
+
+    def test_short_ids_grow_only_on_a_clash(self):
+        ids = [1_300_000_000_000_015_555, 1_300_000_000_000_025_555, 1_300_000_000_000_001_234,
+               1_300_000_000_000_115_557, 1_300_000_000_000_215_557]
+        self.assertEqual(list(D._short_ids(ids).values()), ["15555", "25555", "1234", "115557", "215557"])
+
+    async def test_ids_round_trip_through_react_and_reply_even_on_a_clash(self):
+        older, newer = 1_300_000_000_000_015_555, 1_300_000_000_000_025_555  # same last 4 digits
+        self.set_history(self.msg(newer, self.alt, "Feito."), self.msg(older, self.me, "faz o deploy"))
+        out, _, _ = await self.d.cmd_history()
+        shown = [line.split("#", 1)[1].split(":", 1)[0] for line in out.splitlines()[1:]]
+        self.assertEqual(shown, ["15555", "25555"])
+        for short, full in zip(shown, (older, newer)):
+            self.d.dm.get_partial_message.reset_mock()
+            self.assertEqual((await self.d.cmd_react(short, "👍"))[0], "REACTED")
+            self.d.dm.get_partial_message.assert_called_once_with(full)
+            self.assertEqual((await self.d.cmd_send("ok", reply=short))[0], "SENT")
+            self.assertEqual(self.d.dm.send.call_args.kwargs["reference"].message_id, full)
+        self.d.dm.get_partial_message.reset_mock()
+        await self.d.cmd_react("5555", "👍")  # why history printed more digits: the bare 4 pick the newest
+        self.d.dm.get_partial_message.assert_called_once_with(newer)
+
+
 class ConfirmTest(unittest.IsolatedAsyncioTestCase):
     """`ask --confirm`: ✅/❌ put on the question, which answers end it, and the alt's own reactions
     taken off afterwards whatever happened."""
