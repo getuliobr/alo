@@ -199,6 +199,29 @@ class DaemonTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(self.d._ingest(dm_msg(7, self.me, self.d.dm, attachments=[voice])), 1)
         self.assertEqual(self.ids(), [])
 
+    async def test_new_gateway_session_catches_up_dms_sent_while_disconnected(self):
+        # After a long disconnect (the Mac asleep) Discord starts a new session, READY fires again,
+        # and nothing sent meanwhile is replayed. Those DMs must still reach the inbox.
+        self.d._ready_once = True
+        self.d._state["last_seen"] = 5
+        missed = [dm_msg(6, self.me, self.d.dm, "te mandaram pedidos?"), dm_msg(7, self.me, self.d.dm, "historico")]
+
+        async def history(**kw):
+            for m in missed:
+                yield m
+
+        self.d.dm.history = history
+        self.d._catch_up_friend_requests = mock.AsyncMock()
+        await self.d.on_ready()
+        self.assertEqual(self.ids(), [6, 7])
+        self.d._catch_up_friend_requests.assert_awaited_once()
+
+    async def test_catch_up_skips_a_dm_the_gateway_is_still_ingesting(self):
+        self.d._ingesting.add(9)  # e.g. a voice message still being transcribed
+        await self.d._ingest(dm_msg(9, self.me, self.d.dm, "oi"))
+        self.assertEqual(self.ids(), [])
+        self.assertIn(9, self.d._ingesting)  # the in-flight ingest still owns it
+
     async def test_voice_message_language_outside_langs_is_ignored(self):
         self.d.stt.result = ("hola, qué tal", "es")
         voice = SimpleNamespace(filename="v.ogg", content_type="audio/ogg", save=mock.AsyncMock())

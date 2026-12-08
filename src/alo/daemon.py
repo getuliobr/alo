@@ -191,6 +191,12 @@ class Daemon:
 
     async def on_ready(self):
         if self._ready_once:
+            # A new gateway session: after a long disconnect (the Mac asleep, the network down) the
+            # old session can't be resumed, and Discord doesn't replay what was sent meanwhile. Read
+            # it back the way startup does, or those DMs and friend requests are never seen.
+            log.warning("gateway session restarted; catching up on what came in while disconnected")
+            await self._catch_up()
+            await self._catch_up_friend_requests()
             return
         self._ready_once = True
         self.user = self.client.get_user(self.uid) or await self.client.fetch_user(self.uid)
@@ -202,12 +208,16 @@ class Daemon:
         self.server = await asyncio.start_unix_server(self._handle, path=str(SOCK))
         os.chmod(SOCK, 0o600)
         asyncio.create_task(self._ticker())
+        await self._catch_up_friend_requests()
+        log.warning("ready as %s; reaching %s", self.client.user, self.user)
+
+    async def _catch_up_friend_requests(self):
+        """Requests that came in while the daemon was down or disconnected (seen ones are skipped)."""
         import discord
 
-        for rel in self.client.relationships:  # requests that came in while the daemon was down
+        for rel in self.client.relationships:
             if rel.type in (discord.RelationshipType.incoming_request, discord.RelationshipType.outgoing_request):
                 await self.on_relationship_add(rel)
-        log.warning("ready as %s; reaching %s", self.client.user, self.user)
 
     async def _catch_up(self):
         """Pick up DMs the user sent while the daemon wasn't running."""
@@ -477,8 +487,10 @@ class Daemon:
             self.last_typing = time.monotonic()
 
     async def _ingest(self, msg):
-        if msg.id in self._delivered:
-            return  # catch-up after a restart can fetch DMs that were already delivered
+        if msg.id in self._delivered or msg.id in self._ingesting:
+            # Catch-up (after a restart or a reconnect) can fetch DMs that were already delivered,
+            # or that the live gateway is still downloading or transcribing.
+            return
         # Until it's in the inbox, it holds the catch-up cutoff back (see _mark_delivered), so a
         # slow voice-message transcription isn't skipped if the daemon restarts meanwhile.
         self._ingesting.add(msg.id)
