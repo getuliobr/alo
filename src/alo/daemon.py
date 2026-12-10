@@ -1075,9 +1075,10 @@ class Daemon:
         entries = [e for e in self.inbox if e["id"] in ids]
         lines = []
         for m in got:
-            body = " ⏎ ".join((m.content or "").splitlines())
-            if m.attachments:
-                body = (body + " " if body else "") + f"[{len(m.attachments)} attachment(s)]"
+            body = " ".join([" ⏎ ".join((m.content or "").splitlines())] + self._extras(m)).strip()
+            atts = self._attachments(m)
+            if atts:
+                body = (body + " " if body else "") + f"[{len(atts)} attachment(s)]"
             lines.append(f"CALLEE {user.name} ({_hhmm(m.created_at)}) #{str(m.id)[-4:]}: {body}")
         return f"SENT to {user.name}\n" + "\n".join(lines), OK, self._commit_msgs(entries)
 
@@ -1181,9 +1182,10 @@ class Daemon:
             return f"NO_REPLY from {user.name} since the alt's last message", SILENCE, None
         lines = []
         for m in reversed(theirs[:limit]):
-            body = " ⏎ ".join((m.content or "").splitlines())
-            if m.attachments:
-                body = (body + " " if body else "") + f"[{len(m.attachments)} attachment(s)]"
+            body = " ".join([" ⏎ ".join((m.content or "").splitlines())] + self._extras(m)).strip()
+            atts = self._attachments(m)
+            if atts:
+                body = (body + " " if body else "") + f"[{len(atts)} attachment(s)]"
             lines.append(f"CALLEE {user.name} ({_hhmm(m.created_at)}) #{str(m.id)[-4:]}: {body}")
         return "\n".join(lines), OK, None
 
