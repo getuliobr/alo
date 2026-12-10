@@ -822,6 +822,16 @@ class HistoryTest(unittest.IsolatedAsyncioTestCase):
         ])
         self.assertEqual(self.limits, [D.HISTORY_MAX])  # the whole window --reply/react search
 
+    async def test_forward_is_shown_with_its_content_not_as_a_reply(self):
+        fwd = self.msg(self.A, self.me, reference=SimpleNamespace(
+            message_id=999, resolved=None, type=discord.MessageReferenceType.forward))
+        fwd.message_snapshots = [SimpleNamespace(content="olha esse", attachments=[SimpleNamespace(filename="a.png")],
+                                                 embeds=[], stickers=[SimpleNamespace(name="joinha")])]
+        self.set_history(fwd)
+        out, _, _ = await self.d.cmd_history()
+        self.assertEqual(out.splitlines()[1],
+                         f'USER ({self.stamp(self.now)}) #1111: [forwarded: "olha esse"] [sticker: joinha] [attachment: a.png]')
+
     async def test_date_shown_when_messages_span_days(self):
         old = self.now - dt.timedelta(days=2)
         self.set_history(self.msg(self.B, self.alt, "bom dia"), self.msg(self.A, self.me, "boa noite", at=old))
@@ -1272,6 +1282,53 @@ class MuteTest(unittest.IsolatedAsyncioTestCase):
         )
         await self.d.on_relationship_add(SimpleNamespace(type=discord.RelationshipType.incoming_request, user=self.friend))
         self.assertEqual(self.d.inbox, [])
+
+    # -- forwards and stickers (they used to arrive as "[replying to a message that's no longer available]")
+
+    def forward(self, mid, author, channel, snap_content="", snap_attachments=(), snap_embeds=(), snap_stickers=()):
+        snap = SimpleNamespace(content=snap_content, attachments=list(snap_attachments), embeds=list(snap_embeds),
+                               stickers=list(snap_stickers))
+        m = dm_msg(mid, author, channel)
+        m.reference = SimpleNamespace(message_id=999, channel_id=777, resolved=None,
+                                      type=discord.MessageReferenceType.forward)
+        m.message_snapshots = [snap]
+        return m
+
+    async def test_friends_forward_shows_its_content_not_a_dead_reply(self):
+        await self.d.on_message(self.forward(501, self.friend, self.fdm, "olha isso\nkkk"))
+        self.fdm.fetch_message.assert_not_awaited()  # the original lives in another channel
+        self.assertEqual(self.d.inbox[-1]["text"], '[forwarded: "olha isso ⏎ kkk"]')
+        self.assertEqual(self.d.inbox[-1]["who"], "CALLEE friend")
+
+    async def test_friends_forwarded_image_is_saved_like_their_own(self):
+        async def save(path):
+            Path(path).write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 20)
+        image = SimpleNamespace(filename="meme.png", content_type="image/png", size=30, id=7, save=save)
+        with mock.patch.object(D, "_image_dir", return_value=self.tmp):
+            await self.d.on_message(self.forward(502, self.friend, self.fdm, snap_attachments=[image]))
+        text = self.d.inbox[-1]["text"]
+        self.assertTrue(text.startswith("[forwarded message] [image saved to "), text)
+
+    async def test_friends_forwarded_non_image_is_not_downloaded(self):
+        doc = SimpleNamespace(filename="x.exe", content_type="application/octet-stream", size=30, id=8,
+                              save=mock.AsyncMock())
+        await self.d.on_message(self.forward(503, self.friend, self.fdm, snap_attachments=[doc]))
+        doc.save.assert_not_awaited()
+        self.assertIn("not downloaded: not an image", self.d.inbox[-1]["text"])
+
+    async def test_stickers_and_forwarded_embeds_are_named(self):
+        sticker = SimpleNamespace(name="pepe dança")
+        msg = dm_msg(504, self.friend, self.fdm)
+        msg.stickers = [sticker]
+        await self.d.on_message(msg)
+        self.assertEqual(self.d.inbox[-1]["text"], "[sticker: pepe dança]")
+        emb = SimpleNamespace(title="Vídeo engraçado", description=None, url=None)
+        await self.d.on_message(self.forward(505, self.friend, self.fdm, snap_embeds=[emb]))
+        self.assertEqual(self.d.inbox[-1]["text"], "[forwarded message] [embed: Vídeo engraçado]")
+
+    async def test_users_forward_is_read_too(self):
+        await self.d.on_message(self.forward(506, self.me, self.d.dm, "manda isso pro zeedy"))
+        self.assertEqual(self.d.inbox[-1], {"id": 506, "text": '[forwarded: "manda isso pro zeedy"]', "at": D._hhmm(NOW), "who": "USER"})
 
     async def test_others_are_unaffected(self):
         await self.d.cmd_mute("friend")

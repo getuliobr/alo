@@ -276,8 +276,9 @@ class Daemon:
             reply = await self._reply_context(msg)
             if reply:
                 text = f"{reply} {text}".strip()
+            text = " ".join([text] + self._extras(msg)).strip()
             # A friend's files are untrusted: only images are saved (to be looked at), nothing else.
-            notes = [await self._save_image(att, msg.id) for att in msg.attachments]
+            notes = [await self._save_image(att, msg.id) for att in self._attachments(msg)]
             notes += await self._gif_previews(msg)
             text = " ".join([text] + notes).strip()
         if msg.author.id in self._muted():
@@ -317,16 +318,22 @@ class Daemon:
         return f"[image saved to {path}]"
 
     async def _gif_previews(self, msg) -> list[str]:
-        """Tenor/Giphy links: save the preview image Discord makes for them."""
-        if not GIF_LINK.search(msg.content or ""):
-            return []
-        embeds = msg.embeds
+        """Tenor/Giphy links (in the message or in a message it forwards): save the preview image
+        Discord makes for them."""
+        embeds = []
+        if GIF_LINK.search(msg.content or ""):
+            embeds = list(getattr(msg, "embeds", None) or [])
+            if not embeds:
+                await asyncio.sleep(2)  # Discord adds link embeds a moment after the message
+                try:
+                    embeds = (await msg.channel.fetch_message(msg.id)).embeds
+                except Exception:
+                    embeds = []
+        for snap in self._snapshots(msg):  # a forward carries its embeds already
+            if GIF_LINK.search(snap.content or ""):
+                embeds += list(snap.embeds or [])
         if not embeds:
-            await asyncio.sleep(2)  # Discord adds link embeds a moment after the message
-            try:
-                embeds = (await msg.channel.fetch_message(msg.id)).embeds
-            except Exception:
-                embeds = []
+            return []
         import aiohttp
 
         notes = []
@@ -444,6 +451,9 @@ class Daemon:
     @staticmethod
     def _snippet(msg, limit: int = 80) -> str:
         body = " ".join((msg.content or "").split())
+        snaps = Daemon._snapshots(msg)
+        if not body and snaps:
+            body = "[forwarded] " + " ".join((snaps[0].content or "").split())
         if not body:
             atts = list(msg.attachments or [])
             if any(getattr(a, "is_voice_message", lambda: False)() for a in atts):
@@ -452,12 +462,50 @@ class Daemon:
                 body = f"[{len(atts)} attachment(s)]" if atts else "[no text]"
         return body if len(body) <= limit else body[: limit - 3] + "..."
 
+    @staticmethod
+    def _snapshots(msg) -> list:
+        """The messages a Discord forward carries (`message_snapshots`); [] for anything else."""
+        return list(getattr(msg, "message_snapshots", None) or [])
+
+    @classmethod
+    def _is_forward(cls, msg) -> bool:
+        """A forward also has a `reference`, to the original message in another channel: it is
+        not a reply, and that message usually can't be fetched from here."""
+        import discord
+
+        ref = getattr(msg, "reference", None)
+        return bool(cls._snapshots(msg)) or getattr(ref, "type", None) == discord.MessageReferenceType.forward
+
+    @classmethod
+    def _attachments(cls, msg) -> list:
+        """The message's own attachments, then those of the messages it forwards."""
+        atts = list(getattr(msg, "attachments", None) or [])
+        for snap in cls._snapshots(msg):
+            atts += list(snap.attachments or [])
+        return atts
+
+    @classmethod
+    def _extras(cls, msg) -> list[str]:
+        """Text for what isn't in `content`: stickers, and the content of forwarded messages
+        (their attachments go through `_attachments`)."""
+        parts = [f"[sticker: {st.name}]" for st in getattr(msg, "stickers", None) or []]
+        for snap in cls._snapshots(msg):
+            body = " ⏎ ".join((snap.content or "").splitlines())
+            parts.append(f'[forwarded: "{body}"]' if body else "[forwarded message]")
+            parts += [f"[sticker: {st.name}]" for st in snap.stickers or []]
+            if not body:
+                for emb in snap.embeds or []:
+                    title = " ".join(str(emb.title or emb.description or emb.url or "").split())[:120]
+                    if title:
+                        parts.append(f"[embed: {title}]")
+        return parts
+
     async def _reply_context(self, msg) -> str:
         """'[replying to Claude: "..."]' when the message is a Discord reply, else ''."""
         import discord
 
         ref = getattr(msg, "reference", None)
-        if ref is None or ref.message_id is None:
+        if ref is None or ref.message_id is None or self._is_forward(msg):
             return ""
         orig = ref.resolved if isinstance(ref.resolved, discord.Message) else None
         if orig is None:
@@ -512,8 +560,8 @@ class Daemon:
             await self._add_inbox(msg.id, text, msg.created_at)
             return
         reply = await self._reply_context(msg)
-        parts = ([reply] if reply else []) + ([msg.content] if msg.content else [])
-        for att in msg.attachments:
+        parts = ([reply] if reply else []) + ([msg.content] if msg.content else []) + self._extras(msg)
+        for att in self._attachments(msg):
             ATTACH_DIR.mkdir(parents=True, exist_ok=True)
             path = ATTACH_DIR / f"{msg.id}_{Path(att.filename).name}"
             try:
@@ -1179,7 +1227,7 @@ class Daemon:
             return "[voice call]"
         parts = []
         ref = getattr(msg, "reference", None)
-        if ref is not None and ref.message_id is not None:
+        if ref is not None and ref.message_id is not None and not self._is_forward(msg):
             resolved = getattr(ref, "resolved", None)  # Discord sends the replied-to message along
             orig = known.get(ref.message_id) or (resolved if isinstance(resolved, discord.Message) else None)
             if orig is not None:
@@ -1190,13 +1238,12 @@ class Daemon:
                 parts.append("[replying to an older message]")
         if msg.content:
             parts.append(" ⏎ ".join(msg.content.splitlines()))
-        for att in msg.attachments or []:
+        parts += self._extras(msg)  # stickers, forwarded content
+        for att in self._attachments(msg):
             if getattr(att, "is_voice_message", lambda: False)():
                 parts.append("[voice message]")
             else:
                 parts.append(f"[attachment: {att.filename}]")
-        for sticker in getattr(msg, "stickers", None) or []:
-            parts.append(f"[sticker: {sticker.name}]")
         return " ".join(parts) or "[no text]"
 
     async def cmd_ask(
