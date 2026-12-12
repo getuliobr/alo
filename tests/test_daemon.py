@@ -1316,6 +1316,25 @@ class MuteTest(unittest.IsolatedAsyncioTestCase):
         doc.save.assert_not_awaited()
         self.assertIn("not downloaded: not an image", self.d.inbox[-1]["text"])
 
+    async def test_replies_saves_friends_images_but_not_other_files(self):
+        async def save(path):
+            Path(path).write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 20)
+        image = SimpleNamespace(filename="print.png", content_type="image/png", size=30, id=9, save=save)
+        doc = SimpleNamespace(filename="x.exe", content_type="application/octet-stream", size=30, id=10,
+                              save=mock.AsyncMock())
+        self.fdm.history = history(
+            dm_msg(602, self.friend, self.fdm, "olha", attachments=[image, doc]),
+            dm_msg(601, self.alt, self.fdm, "oi"),
+        )
+        self.d._target = mock.AsyncMock(return_value=(self.friend, self.fdm))
+        with mock.patch.object(D, "_image_dir", return_value=self.tmp):
+            out, code, commit = await self.d.cmd_replies(to="friend")
+        self.assertEqual((code, commit), (D.OK, None))
+        self.assertIn("olha [image saved to ", out)
+        self.assertIn("x.exe (application/octet-stream), not downloaded: not an image", out)
+        doc.save.assert_not_awaited()
+        self.assertEqual(self.d.inbox, [])  # still nothing queued or marked read
+
     async def test_stickers_and_forwarded_embeds_are_named(self):
         sticker = SimpleNamespace(name="pepe dança")
         msg = dm_msg(504, self.friend, self.fdm)

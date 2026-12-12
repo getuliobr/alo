@@ -1182,10 +1182,9 @@ class Daemon:
             return f"NO_REPLY from {user.name} since the alt's last message", SILENCE, None
         lines = []
         for m in reversed(theirs[:limit]):
-            body = " ".join([" ⏎ ".join((m.content or "").splitlines())] + self._extras(m)).strip()
-            atts = self._attachments(m)
-            if atts:
-                body = (body + " " if body else "") + f"[{len(atts)} attachment(s)]"
+            # Images are saved like a live friend message's (checked, private, purged); other files are only named.
+            notes = [await self._save_image(att, m.id) for att in self._attachments(m)]
+            body = " ".join([" ⏎ ".join((m.content or "").splitlines())] + self._extras(m) + notes).strip()
             lines.append(f"CALLEE {user.name} ({_hhmm(m.created_at)}) #{str(m.id)[-4:]}: {body}")
         return "\n".join(lines), OK, None
 

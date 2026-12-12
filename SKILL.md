@@ -38,7 +38,7 @@ The old `~/.config/call-me` and `~/.cache/call-me` folders still work: they're u
 | `alo ask "QUESTION" --choices "A" "B" …` | Multiple choice (2–20 options) with 🇦 🇧 … already on it; the user clicks one. | `CHOICE A: <option>` or `ANSWERED_IN_TEXT`, then the `ask` lines; or `NO_REPLY` |
 | `alo react ID EMOJI [--to <friend>] [--remove]` | Reacts to a message with a unicode emoji. ID is the number after `#` in an events/inbox/history line, or `last` for the other person's latest message. `--to` reacts in a friend's DM; `--remove` takes the reaction off. | `REACTED` / `REACTION_REMOVED` |
 | `alo mute <friend>` / `alo unmute <friend>` | Stops a friend's messages from reaching you, or lets them through again. Nothing changes on Discord. | `MUTED <name>` / `ALREADY_MUTED <name>`, `UNMUTED <name>` / `NOT_MUTED <name>` |
-| `alo replies --to <friend>` | Read-only. A friend's DMs sent after the alt's last message to them, never older history. | `CALLEE <name> (HH:MM): …`, or `NO_REPLY …` (exit 4) |
+| `alo replies --to <friend>` | A friend's DMs sent after the alt's last message to them, never older history. Nothing is marked read; their images are saved like live ones. | `CALLEE <name> (HH:MM): …`, or `NO_REPLY …` (exit 4) |
 | `alo wait [--timeout 540]` | Waits for the next DM. Returns unread ones immediately. | `USER (HH:MM): …` or `NO_REPLY` |
 | `alo inbox` | Unread DMs, without waiting. | lines or `NO_MESSAGES` |
 | `alo history [-n 20]` | Read-only. The last N messages (max 100) of the DM with the user, both sides, oldest first, read from Discord. Nothing is marked read. | `HISTORY: …` header, then `USER` / `CLAUDE (HH:MM) #id: …` lines; or `NO_MESSAGES` |
@@ -157,7 +157,7 @@ If `call` returns `NO_ANSWER`/`DECLINED`, fall back to text: `alo ask "…"`.
 `alo call "…" --to <friend username|id>` rings another friend of the alt.
 `alo send "…" --to <friend>` DMs them; add `--voice` to send a voice message. `alo ask "…" --to <friend>` DMs them and waits for the reply.
 Only their messages sent after yours are read.
-`alo replies --to <friend>` shows what they sent since your last message, without waiting.
+`alo replies --to <friend>` shows what they sent since your last message, without waiting. Their images are saved for you to look at, like a live message's (only images, deleted after 15 minutes); other files are only named. Use it to see a friend's image you missed, such as one sent while the daemon was down.
 `alo react ID EMOJI --to <friend>` reacts to a message in their DM.
 
 Use these only when the user explicitly asks:
