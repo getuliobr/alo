@@ -563,7 +563,7 @@ class Daemon:
         parts = ([reply] if reply else []) + ([msg.content] if msg.content else []) + self._extras(msg)
         for att in self._attachments(msg):
             ATTACH_DIR.mkdir(parents=True, exist_ok=True)
-            path = ATTACH_DIR / f"{msg.id}_{Path(att.filename).name}"
+            path = ATTACH_DIR / f"{msg.id}_{att.id}_{Path(att.filename).name}"
             try:
                 await att.save(path)
             except Exception as e:

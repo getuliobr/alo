@@ -7,6 +7,7 @@ import datetime as dt
 import functools
 import json
 import logging
+import re
 import tempfile
 import time
 import unittest
@@ -162,7 +163,7 @@ class DaemonTest(unittest.IsolatedAsyncioTestCase):
         async def save(path):
             Path(path).write_bytes(b"ogg")
 
-        voice = SimpleNamespace(filename="voice.ogg", content_type="audio/ogg", save=save, is_voice_message=lambda: True)
+        voice = SimpleNamespace(filename="voice.ogg", content_type="audio/ogg", id=1, save=save, is_voice_message=lambda: True)
         voice_task = asyncio.create_task(d._ingest(dm_msg(100, self.me, d.dm, attachments=[voice])))
         await asyncio.sleep(0.01)  # now transcribing
         await d._ingest(dm_msg(101, self.me, d.dm, "and a text"))
@@ -195,7 +196,7 @@ class DaemonTest(unittest.IsolatedAsyncioTestCase):
     async def test_catch_up_skips_delivered_dms_without_reprocessing(self):
         self.d._commit_msgs([{"id": 7, "who": "USER"}])()
         self.d.stt.release = asyncio.Event()  # would hang if it tried to transcribe again
-        voice = SimpleNamespace(filename="v.ogg", content_type="audio/ogg", save=mock.AsyncMock())
+        voice = SimpleNamespace(filename="v.ogg", content_type="audio/ogg", id=1, save=mock.AsyncMock())
         await asyncio.wait_for(self.d._ingest(dm_msg(7, self.me, self.d.dm, attachments=[voice])), 1)
         self.assertEqual(self.ids(), [])
 
@@ -224,7 +225,7 @@ class DaemonTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_voice_message_language_outside_langs_is_ignored(self):
         self.d.stt.result = ("hola, qué tal", "es")
-        voice = SimpleNamespace(filename="v.ogg", content_type="audio/ogg", save=mock.AsyncMock())
+        voice = SimpleNamespace(filename="v.ogg", content_type="audio/ogg", id=1, save=mock.AsyncMock())
         await self.d._ingest(dm_msg(8, self.me, self.d.dm, attachments=[voice]))
         self.assertIsNone(self.d.lang)
 
@@ -1308,6 +1309,16 @@ class MuteTest(unittest.IsolatedAsyncioTestCase):
             await self.d.on_message(self.forward(502, self.friend, self.fdm, snap_attachments=[image]))
         text = self.d.inbox[-1]["text"]
         self.assertTrue(text.startswith("[forwarded message] [image saved to "), text)
+
+    async def test_same_named_attachments_in_one_message_are_both_kept(self):
+        """Two pasted screenshots are both called image.png; the second used to overwrite the first."""
+        def shot(att_id, data):
+            async def save(path):
+                Path(path).write_bytes(data)
+            return SimpleNamespace(filename="image.png", content_type="image/png", size=30, id=att_id, save=save)
+        await self.d._ingest(dm_msg(505, self.me, self.d.dm, attachments=[shot(11, b"one"), shot(12, b"two")]))
+        paths = re.findall(r"\[attachment saved to (.+?)\]", self.d.inbox[-1]["text"])
+        self.assertEqual([Path(x).read_bytes() for x in paths], [b"one", b"two"])
 
     async def test_friends_forwarded_non_image_is_not_downloaded(self):
         doc = SimpleNamespace(filename="x.exe", content_type="application/octet-stream", size=30, id=8,
