@@ -70,6 +70,7 @@ See [SKILL.md](SKILL.md) for the commands and how Claude is meant to use them.
 | `pronounce` | Respellings for the voice, for example `{"Joao": "João"}`. |
 | `langs` | Languages accepted from speech recognition (default `["pt", "en"]`). Speech recognized as another language, or with low confidence, is treated as background noise. |
 | `filler` | `false` turns off the "hmm" at the end of your turn. |
+| `talk_model` | Claude model for `alo talk` (default `sonnet`). Its personality goes in an optional `talk.md` next to the config. |
 
 ## Swapping the voice
 

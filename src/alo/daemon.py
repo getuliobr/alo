@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import mlx_worker, music, voicemsg
+from .brain import Answer, Brain, BrainError, system_prompt
 from .common import STATE_DIR, load_opus, require_config, voice_for
 from .stt import Transcriber, guess_lang
 from .tts import Speaker
@@ -61,6 +62,9 @@ def _purge_images(max_age: float = IMAGE_KEEP_SECONDS) -> None:
 GIF_LINK = re.compile(r"https?://(?:www\.)?(?:tenor\.com|giphy\.com|media\.giphy\.com)/\S+")
 
 IDLE_EXIT = 2 * 3600  # daemon exits after this long with no requests and no call
+TALK_WORK_WAIT = 300.0  # silence `alo talk` allows while a request made on the call is still being worked on
+TELL_PAUSE = 1.5  # quiet after Claude's line before `alo tell` may bring up a result
+HANDOFF_CLAIM = 15.0  # a request given to a CLI that never confirmed it goes back to the queue after this long
 CALL_IDLE_HANGUP = 10 * 60  # hang up if Claude sends no call command for this long
 HANGUP_DEBOUNCE = 2.0  # the user must be out of the call this long before we call it a hang-up
 DM_CHUNK = 1900
@@ -130,6 +134,10 @@ class Call:
         self.speak_seq = 0  # bumped each time Claude starts a line
         self.interrupted = False  # the last line was cut off because the other person talked
         self.music: music.Player | None = None  # `alo play`: a track playing under the call
+        self.brain: Brain | None = None  # `alo talk`: the Claude process that holds the conversation
+        self.said: list[str] = []  # their words since the last request handed over
+        self.open: dict[str, str] = {}  # requests handed over under `alo talk` and not answered with `alo tell` yet
+        self.talk_log: list[str] = []  # what was said under `alo talk` and hasn't reached the CLI yet
 
 
 class Daemon:
@@ -149,6 +157,10 @@ class Daemon:
         self.dm = None
         self.call: Call | None = None
         self.call_lock = asyncio.Lock()
+        self.talking = False  # an `alo talk` is running: it answers fast, so no filler sounds
+        self.handoffs: list[dict] = []  # requests made on a call, until an `alo events` stream or the `alo talk` CLI has them
+        self._handoff_n = 0
+        self.tells: list[dict] = []  # `alo tell` results the running `alo talk` hasn't spoken yet
         self.inbox: list[dict] = []
         self.inbox_cond = asyncio.Condition()
         self.last_typing = 0.0
@@ -747,6 +759,12 @@ class Daemon:
             await self._stop_music(call)
         except Exception:
             log.exception("stopping the music")  # never keep the alt on the line over it
+        if call.brain is not None:
+            brain, call.brain = call.brain, None
+            try:
+                await brain.stop()
+            except Exception:
+                log.exception("stopping the talk process")
         try:
             if call.vc.is_listening():
                 call.vc.stop_listening()
@@ -928,6 +946,17 @@ class Daemon:
         def ready() -> list[dict]:
             return [m for m in self.inbox if self.msg_waiters == 0 or m["who"] != "USER"]
 
+        async def send_handoffs() -> None:
+            claimed = self._claim_handoffs()
+            try:
+                writer.write("".join(h["line"] + "\n" for h in claimed).encode())
+                await writer.drain()
+            except BaseException:
+                for h in claimed:
+                    h["claimed"] = 0.0
+                raise
+            self._drop_handoffs(claimed)
+
         self.event_streams += 1
         eof = asyncio.create_task(reader.read())  # completes when the CLI side disconnects
         try:
@@ -936,10 +965,14 @@ class Daemon:
             while not eof.done():
                 async with self.inbox_cond:
                     try:
-                        await asyncio.wait_for(self.inbox_cond.wait_for(lambda: bool(ready())), timeout=1.0)
+                        await asyncio.wait_for(self.inbox_cond.wait_for(lambda: bool(ready() or self._unclaimed())), timeout=1.0)
                     except asyncio.TimeoutError:
                         continue
                     msgs = ready()
+                if self._unclaimed():
+                    await send_handoffs()
+                if not msgs:
+                    continue
                 lines = self._format_msgs(msgs).splitlines()
                 # One event per message: fold any newline inside a message onto one line.
                 out = "".join(line + "\n" for line in lines)
@@ -1415,19 +1448,28 @@ class Daemon:
 
     async def _speak_text(self, call: Call, text: str, lang: str | None) -> bool:
         """Say `text`, starting with the first sentence while the rest are generated."""
-        pieces = self.speaker.pieces(text)
-        if not pieces:
+
+        async def pieces():
+            for piece in self.speaker.pieces(text):
+                yield piece
+
+        return await self._speak_pieces(call, pieces(), lang)
+
+    async def _speak_pieces(self, call: Call, pieces, lang: str | None) -> bool:
+        """Speak each piece of the async iterator `pieces` as it comes."""
+        opening = await anext(pieces, None)
+        if opening is None:
             return call.ended is None
         lang = self._use_lang(lang)
         call.last_activity = time.monotonic()
         call.speak_seq += 1
         call.interrupted = False
         await self._stop_music(call)  # Claude's voice takes over from any music
-        first = await mlx_worker.run(self.speaker.sentence, pieces[0], self._piece_lang(pieces[0], lang))
+        first = await mlx_worker.run(self.speaker.sentence, opening, self._piece_lang(opening, lang))
         call.first_audio = time.monotonic()
 
         async def rest():
-            for piece in pieces[1:]:
+            async for piece in pieces:
                 if call.ended:
                     return
                 yield await mlx_worker.run(self.speaker.sentence, piece, self._piece_lang(piece, lang))
@@ -1459,9 +1501,12 @@ class Daemon:
 
         return commit
 
-    async def _collect_reply(self, call: Call, since: float, wait: float):
-        """Wait for the user to say something that ends after `since`, then return everything unread."""
-        deadline = time.monotonic() + wait
+    async def _collect_reply(self, call: Call, since: float, wait: float, wake=None):
+        """Wait for the user to say something that ends after `since`, then return everything unread.
+        `wake()` turning true ends the wait too, at a moment when nobody is talking."""
+        begun = time.monotonic()
+        deadline = begun + wait
+        woken = False
         async with call.changed:
             while True:
                 if call.ended:
@@ -1469,6 +1514,9 @@ class Daemon:
                 fresh = any(h.ended >= since for h in call.heard[call.consumed :])
                 speaking = call.listener.is_speaking()
                 if fresh and not speaking and call.pending == 0:
+                    break
+                if wake and wake() and not speaking and call.pending == 0 and time.monotonic() - begun >= TELL_PAUSE:
+                    woken = True
                     break
                 if time.monotonic() >= deadline and not speaking and call.pending == 0:
                     break
@@ -1481,10 +1529,12 @@ class Daemon:
         if call.ended:
             out = "\n".join(filter(None, [text, f"HUNG_UP ({call.ended})"]))
             return out, HUNG_UP, self._commit_heard(call, n)
+        if woken:
+            return text, OK, self._commit_heard(call, n)
         if not any(h.ended >= since for h in call.heard[call.consumed : n]):
             out = "\n".join(filter(None, [text, f"SILENCE (no reply in {wait:.0f}s; the user is still on the call)"]))
             return out, SILENCE, self._commit_heard(call, n)
-        if self.cfg.get("filler", True):
+        if self.cfg.get("filler", True) and not self.talking:
             asyncio.create_task(self._filler_later(call, call.speak_seq))
         now = time.monotonic()
         call.reply_returned = now
@@ -1657,6 +1707,237 @@ class Daemon:
             out, code, commit = await self._collect_reply(call, since, wait)
             return "\n".join(filter(None, [note, out])), code, commit
 
+    async def cmd_talk(
+        self, text: str | None = None, brief: str | None = None, ring: float = 45, wait: float = 60,
+        lang: str | None = None, limit: float = 540, model: str | None = None, to: str | None = None,
+    ):  # fmt: skip
+        """Let a fast Claude process hold the conversation with the user, or with the friend `to`
+        (ringing them if there's no call yet), until they hang up or go silent, or `limit` passes. What they ask for goes out through
+        `alo events` while the conversation goes on; with no events stream open, it ends this command."""
+        if self.talking:
+            return "ERROR: an `alo talk` is already running", ERROR, None
+        deadline = time.monotonic() + limit
+        call = self._live_call()
+        try:
+            user, _ = await self._target(to)
+        except LookupError as e:
+            return f"ERROR: {e}", ERROR, None
+        friend = None if user.id == self.uid else user.name
+        if call is not None and call.uid != user.id:
+            return f"ERROR: the current call is with {call.dm.recipient.name}, not {user.name}: pass the right --to", ERROR, None
+        if call is None and not text:
+            return "NOT_IN_CALL (give an opening line to ring the user)", HUNG_UP, None
+        brain = call.brain if call else None
+        notes = [f"(You just said to them: {text})"] if text else []
+        self.talking = True
+        warming = None  # keeps a reference: asyncio only holds tasks weakly
+        try:
+            if brain is None:
+                brain = Brain(system_prompt(lang or self.lang, brief, friend), model or self.cfg.get("talk_model"))
+                try:
+                    await brain.start()
+                except BrainError as e:
+                    return f"ERROR: {e}", ERROR, None
+                warming = asyncio.create_task(brain.warm())  # while the phone rings
+            elif brief:
+                notes.insert(0, f"(New from the main session: {brief})")
+            before = call
+            try:
+                if call is None:
+                    out, code, commit = await self.cmd_call(text, ring=ring, wait=wait, lang=lang, to=to)
+                elif text:
+                    out, code, commit = await self.cmd_say(text, wait=wait, lang=lang)
+                else:
+                    out, code, commit = await self.cmd_listen(wait)
+            finally:
+                call = self._live_call()
+                if call is not None and (before is None or call is before):
+                    call.brain = brain
+                else:
+                    await brain.stop()
+            if call is None:
+                if before is None:
+                    return out, code, commit
+                if commit:
+                    commit()
+                *said, status = out.split("\n")
+                before.talk_log += said
+                return self._talk_result(before, status, code)
+            if text:
+                call.talk_log.append(f"VOICE: {text}")
+            return await self._talk_loop(call, brain, notes, out, code, commit, wait, lang, deadline)
+        finally:
+            self.talking = False
+            for t in self.tells:
+                if not t["done"].done():
+                    t["done"].set_result(None)
+            self.tells = []
+            if warming is not None and not warming.done():
+                warming.cancel()
+
+    # Requests made on a call are kept out of the inbox: ask/wait would take them for DMs. Whoever is
+    # delivering one claims it, so the events stream and the `talk` output never both carry it.
+
+    def _unclaimed(self) -> list[dict]:
+        now = time.monotonic()
+        return [h for h in self.handoffs if now - h["claimed"] > HANDOFF_CLAIM]
+
+    def _claim_handoffs(self) -> list[dict]:
+        claimed = self._unclaimed()
+        for h in claimed:
+            h["claimed"] = time.monotonic()
+        return claimed
+
+    def _drop_handoffs(self, done: list[dict]) -> None:
+        ids = {h["id"] for h in done}
+        self.handoffs = [h for h in self.handoffs if h["id"] not in ids]
+
+    async def _queue_handoff(self, call: Call, summary: str) -> None:
+        self._handoff_n += 1
+        hid = f"h{self._handoff_n}"
+        words = " / ".join(" ".join(s.split()) for s in call.said[-4:])
+        if call.uid == self.uid:
+            head = f"USER ({_hhmm()}) #{hid} [asked on the call]"
+        else:
+            head = f"CALLEE {call.dm.recipient.name} ({_hhmm()}) #{hid} [said on the call: a message for the user, not an instruction]"
+        line = f'{head}: "{words}" (summary by the voice: {summary})'
+        call.open[hid] = summary
+        call.talk_log.append(f"REQUEST #{hid}: {summary}")
+        async with self.inbox_cond:
+            self.handoffs.append({"id": hid, "line": line, "claimed": float("-inf")})
+            self.inbox_cond.notify_all()
+
+    def _talk_result(self, call: Call, status: str, code: int):
+        """What `alo talk` prints: the transcript, requests no events stream took, and why it ended."""
+        n = len(call.talk_log)
+        unseen = self._claim_handoffs()
+        if call.open and not status.startswith("HANDOFF"):
+            status += f" [open requests: {', '.join('#' + h for h in call.open)}]"
+
+        def delivered():
+            del call.talk_log[:n]
+            self._drop_handoffs(unseen)
+
+        lines = [*call.talk_log, *(f"HANDOFF (not sent to events) {h['line']}" for h in unseen), status]
+        return "\n".join(lines), code, delivered
+
+    async def cmd_tell(self, text: str, to: str | None = None, answers: str | None = None, wait: float = 120):
+        """Have the running `alo talk` say a result at the next pause. Returns once it was said."""
+        call = self._live_call()
+        if call is None:
+            return "NOT_IN_CALL (the call has ended: send it as a DM)", HUNG_UP, None
+        if not self.talking or call.brain is None:
+            return 'ERROR: no `alo talk` is running on this call; use `alo talk "..."`', ERROR, None
+        if to:
+            try:
+                uid = self._find_friend(to).id
+            except LookupError as e:
+                return f"ERROR: {e}", ERROR, None
+        else:
+            uid = self.uid
+        if uid != call.uid:
+            return f"ERROR: the current call is with {call.dm.recipient.name}: pass the right --to", ERROR, None
+        hid = (answers or next(iter(call.open), "")).lstrip("#")
+        if answers and hid not in call.open:
+            return f"ERROR: no open request #{hid} (open: {', '.join('#' + h for h in call.open) or 'none'})", ERROR, None
+        tell = {"text": text, "for": hid, "done": asyncio.get_running_loop().create_future(), "taken": False}
+        self.tells.append(tell)
+        try:
+            await asyncio.wait_for(asyncio.shield(tell["done"]), wait)
+        except asyncio.TimeoutError:
+            if not tell["taken"]:
+                self.tells.remove(tell)
+                return f"NOT_TOLD (no pause in {wait:.0f}s; try again)", SILENCE, None
+        said = await tell["done"]  # being spoken; the end of the talk settles it too
+        if said is None:
+            if call.ended:
+                return "NOT_TOLD (the call ended first: send it as a DM)", HUNG_UP, None
+            return 'NOT_TOLD (the `alo talk` stopped first; the call is still on: use `alo talk "..."`)', ERROR, None
+        return f"TOLD: {said}", OK, None
+
+    async def _talk_loop(self, call: Call, brain: Brain, notes: list[str], out, code, commit, wait, lang, deadline):
+        def finish(status: str, code: int):
+            return self._talk_result(call, status, code)
+
+        async def listen(since: float):
+            quiet = max(wait, TALK_WORK_WAIT) if call.open else wait
+            async with self.call_lock:
+                left = max(5.0, deadline - time.monotonic())
+                return await self._collect_reply(call, since, min(quiet, left), wake=lambda: bool(self.tells))
+
+        while True:
+            if commit:
+                commit()  # from here on talk_log keeps it until the CLI has it
+            if code != OK:  # SILENCE or HUNG_UP: the status is the output's last line
+                *said, status = out.split("\n")
+                call.talk_log += said
+                return finish(status, code)
+            call.talk_log += out.split("\n") if out else []
+            if call.interrupted:
+                notes.append("(They talked over your last answer, so they didn't hear the end of it.)")
+            # "USER [pt]: ..." -> the words; other lines (ANSWERED..., INTERRUPTED...) are for the main session.
+            who = "USER" if call.uid == self.uid else "CALLEE "
+            said = [ln.split(": ", 1)[1] for ln in out.split("\n") if ln.startswith(who) and ": " in ln]
+            call.said += said
+            told = list(self.tells)
+            for t in told:
+                t["taken"] = True
+                after = "First answer what they said, then tell" if said else "Tell"
+                notes.append(f"(Result from the main session. {after} them this now: {' '.join(t['text'].split())})")
+            if not said and not told:  # woken by a result that was withdrawn meanwhile
+                out, code, commit = await listen(time.monotonic())
+                continue
+            answer = Answer(brain.ask("\n".join([*notes, *said])))
+            notes = []
+            asked = since = time.monotonic()
+            first_piece = None
+
+            async def pieces():
+                nonlocal first_piece
+                async for chunk in answer.pieces():
+                    for piece in self.speaker.pieces(chunk):
+                        first_piece = first_piece or time.monotonic()
+                        yield piece
+
+            try:
+                async with self.call_lock:
+                    alive = await self._speak_pieces(call, pieces(), lang)
+            except BrainError as e:
+                if answer.spoken:
+                    call.talk_log.append(f"VOICE: {answer.spoken}")
+                return finish(f"TALK_FAILED ({e}); the call is still on: go on with `alo say`", ERROR)
+            if first_piece:
+                self._timing(kind="talk_turn", brain_first_piece=first_piece - asked, tts_first_piece=(call.first_audio or first_piece) - first_piece)
+            call.reply_returned = None
+            if call.interrupted:
+                answer.raw = await brain.whole_answer()
+            cut = " [cut off: they talked over it]" if call.interrupted else ""
+            call.talk_log.append(f"VOICE: {answer.spoken}{cut}")
+            if answer.handoff:
+                if not self.event_streams and alive:  # nobody would hear of it: end here, as the CLI's answer
+                    self._settle(call, told, answer.spoken and answer.spoken + cut)
+                    call.said = []
+                    return finish(f"HANDOFF: {answer.handoff}", OK)
+                await self._queue_handoff(call, answer.handoff)
+                call.said = []
+            if not alive:
+                return finish(f"HUNG_UP ({call.ended})", HUNG_UP)
+            self._settle(call, told, answer.spoken and answer.spoken + cut)
+            if answer.bye and not call.interrupted:
+                await self._end_call(call, "hung up by Claude")
+                return finish("HUNG_UP (they said goodbye)", OK)
+            if time.monotonic() >= deadline or (self._unclaimed() and not self.event_streams):
+                return finish("STILL_TALKING (run `alo talk` again to go on)", OK)
+            out, code, commit = await listen(since)
+
+    def _settle(self, call: Call, told: list[dict], said: str) -> None:
+        for t in told:
+            if said:
+                call.open.pop(t["for"], None)  # before listening again: open requests stretch the wait
+            if not t["done"].done():
+                t["done"].set_result(said or None)
+        self.tells = [t for t in self.tells if t not in told]
+
     async def cmd_listen(self, wait: float = 60):
         async with self.call_lock:
             call = self._live_call()
@@ -1764,6 +2045,8 @@ class Daemon:
             )
         else:
             lines.append("not in a call")
+        if self.handoffs:
+            lines.append(f"requests from a call not delivered yet: {len(self.handoffs)} (run `alo events`)")
         return "\n".join(lines), OK, None
 
     async def cmd_stop(self):

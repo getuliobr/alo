@@ -51,6 +51,21 @@ def main(argv: list[str] | None = None) -> int:
     sy.add_argument("--no-listen", action="store_true", help="return as soon as it's said (e.g. 'one moment, checking')")
     sy.add_argument("--lang")
 
+    tk = sub.add_parser("talk", help="let a fast Claude hold the call with the user (rings them if needed); requests come through `alo events`")
+    tk.add_argument("text", nargs="?", help="opening line, or what to say when resuming ('-' reads stdin)")
+    tk.add_argument("--brief", help="context for the conversation: what's going on, what to say or ask")
+    tk.add_argument("--ring", type=float, default=45)
+    tk.add_argument("--wait", type=float, default=60, help="seconds of silence before it comes back (default 60)")
+    tk.add_argument("--limit", type=float, default=480, help="come back after this many seconds of talk (default 480; up to 3600 when run in the background)")
+    tk.add_argument("--model", help="Claude model for the conversation (default: sonnet, or talk_model in the config)")
+    tk.add_argument("--lang")
+    tk.add_argument("--to", help="talk with another friend of the alt instead of the user (repeat it when resuming)")
+
+    te = sub.add_parser("tell", help="while `alo talk` runs: have it say a result at the next pause")
+    te.add_argument("text", help="the result, as facts to tell ('-' reads stdin)")
+    te.add_argument("--for", dest="answers", metavar="ID", help="the request it answers, e.g. h2 (default: the oldest open one)")
+    te.add_argument("--to", help="the friend on the call, if it isn't the user")
+
     li = sub.add_parser("listen", help="in the active call: return what the user says next (or already said)")
     li.add_argument("--wait", type=float, default=60)
 
@@ -206,6 +221,20 @@ def main(argv: list[str] | None = None) -> int:
         wait = min(args.wait, MAX_WAIT)
         req = {"cmd": "say", "text": _text(args.text), "wait": wait, "listen": not args.no_listen, "lang": args.lang}
         return client.request(req, wait + 120)
+    if cmd == "talk":
+        limit = min(args.limit, 3600)
+        req = {"cmd": "talk", "text": _text(args.text), "brief": args.brief, "ring": args.ring, "wait": args.wait}
+        req |= {"lang": args.lang, "limit": limit, "model": args.model}
+        if args.to:
+            req["to"] = args.to
+        return client.request(req, args.ring + limit + args.wait + 120)
+    if cmd == "tell":
+        req = {"cmd": "tell", "text": _text(args.text)}
+        if args.answers:
+            req["answers"] = args.answers
+        if args.to:
+            req["to"] = args.to
+        return client.request(req, 300)
     if cmd == "listen":
         wait = min(args.wait, MAX_WAIT)
         return client.request({"cmd": "listen", "wait": wait}, wait + 60)
