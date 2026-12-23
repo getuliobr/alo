@@ -103,6 +103,147 @@ class BrainTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("--strict-mcp-config", argv)
 
 
+# Hangs on the turns named in argv[2], but only in the first argv[3] processes (counted in the file argv[1]).
+STUCK = """
+import json,sys,time
+f,hang,times=sys.argv[1:]
+with open(f,"a+") as h: h.seek(0); n=len(h.read()); h.write("x")
+def out(w): print(json.dumps({"type":"stream_event","event":{"delta":{"type":"text_delta","text":w}}}),flush=True)
+for l in sys.stdin:
+    t=json.loads(l)["message"]["content"]
+    if n<int(times) and hang in t:
+        if "part" in t: out("Metade")
+        if "late" in t: time.sleep(.35); out("VELHO")
+        else: time.sleep(60)
+    out(f"p{n} "+t)
+    print(json.dumps({"type":"result","result":""}),flush=True)
+"""
+
+
+class StuckBrainTest(unittest.IsolatedAsyncioTestCase):
+    say = BrainTest.say
+
+    async def asyncSetUp(self):
+        import tempfile
+        from pathlib import Path
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.count = Path(tmp.name) / "count"
+        self.procs = []
+        spawn = asyncio.create_subprocess_exec
+
+        async def spy(*a, **k):
+            self.procs.append(await spawn(*a, **k))
+            return self.procs[-1]
+
+        for target, name, value in (
+            (B, "STATE_DIR", Path(tmp.name)), (B, "BUSY_WAIT", 0.3), (B, "FIRST_WORDS", 1.0), (B, "COLD_WORDS", 1.0),
+            (asyncio, "create_subprocess_exec", spy),
+        ):  # fmt: skip
+            p = mock.patch.object(target, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    async def brain(self, hang, times=1):
+        self.b = B.Brain("sys")
+        self.b.argv = lambda: [sys.executable, "-c", STUCK, str(self.count), hang, str(times)]
+        await self.b.start()
+        self.addAsyncCleanup(self.all_dead)
+
+    async def all_dead(self):
+        await self.b.stop()
+        self.assertTrue(all(p.returncode is not None for p in self.procs))
+
+    async def test_a_stuck_warm_up_is_replaced_and_its_waiter_released(self):
+        await self.brain("connecting")
+        warming = asyncio.create_task(self.b.warm())
+        await asyncio.sleep(0)
+        self.assertEqual(await self.say("um"), "p1 um")  # no recap: nothing was said before
+        await asyncio.wait_for(warming, 0.1)
+        self.assertIsNotNone(self.procs[0].returncode)
+        self.assertEqual(await self.say("dois"), "p1 dois")
+
+    async def test_a_stuck_turn_is_sent_again_with_the_conversation(self):
+        await self.brain("dois")
+        self.assertEqual(await self.say("um"), "p0 um")
+        got = await self.say("dois")
+        self.assertTrue(got.startswith("p1 (You were restarted"), got)
+        self.assertIn("Sent to you: um\nYou answered: p0 um\n", got)
+        self.assertTrue(got.endswith("-----\ndois"), got)
+        self.assertEqual(got.count("dois"), 1)
+        self.assertEqual(await self.say("três"), "p1 três")  # told only once
+
+    async def test_it_fails_after_one_restart_and_the_next_talk_can_go_on(self):
+        await self.brain("dois", times=2)
+        with self.assertRaisesRegex(B.BrainError, "no answer"):
+            await self.say("dois")
+        self.assertEqual(len(self.procs), 2)
+        self.assertTrue((await self.say("três")).startswith("p2 "))
+
+    async def test_a_turn_partly_spoken_isnt_sent_again(self):
+        await self.brain("part")
+        with self.assertRaises(B.BrainStuck):
+            async for _ in self.b.ask("part", lambda: False):
+                pass
+        self.assertEqual(len(self.procs), 1)
+
+    async def test_text_not_spoken_yet_is_dropped_and_sent_again(self):
+        await self.brain("part")
+
+        def restarting():
+            self.assertEqual((a.raw, a.done), ("Metade", 0))
+            a.raw = ""
+            return True
+
+        a = B.Answer(self.b.ask("part", restarting))
+        self.assertEqual([p async for p in a.pieces()], ["p1 part"])
+        self.assertEqual(await self.b.whole_answer(), "p1 part")
+
+    async def test_a_late_answer_of_the_old_process_never_leaks(self):
+        await self.brain("late")
+        gen = self.b.ask("late")
+        first = asyncio.create_task(anext(gen))
+        await asyncio.sleep(0)
+        with mock.patch.object(B, "BUSY_WAIT", 0.05):
+            got = await self.say("dois")
+        with self.assertRaises(B.BrainError):
+            await first
+        await asyncio.sleep(0.5)
+        self.assertNotIn("VELHO", got + await self.b.whole_answer())
+
+    async def test_stop_in_the_middle_of_a_restart(self):
+        await self.brain("dois")
+        real, spawning, go = asyncio.create_subprocess_exec, asyncio.Event(), asyncio.Event()
+
+        async def slow(*a, **k):
+            proc = await real(*a, **k)
+            spawning.set()
+            await go.wait()
+            return proc
+
+        with mock.patch.object(asyncio, "create_subprocess_exec", slow):
+            asking = asyncio.create_task(self.say("dois"))
+            await spawning.wait()
+            stopping = asyncio.create_task(self.b.stop())
+            await asyncio.sleep(0.01)
+            go.set()
+            await stopping
+        self.assertEqual(len(self.procs), 2)
+        self.assertTrue(all(p.returncode is not None for p in self.procs))
+        with self.assertRaisesRegex(B.BrainError, "stopped"):
+            await asyncio.wait_for(asking, 0.2)
+
+    async def test_stop_ends_a_waiting_turn_without_a_restart(self):
+        await self.brain("dois")
+        asking = asyncio.create_task(self.say("dois"))
+        await asyncio.sleep(0.05)
+        await self.b.stop()
+        with self.assertRaisesRegex(B.BrainError, "stopped"):
+            await asyncio.wait_for(asking, 0.2)
+        self.assertEqual(len(self.procs), 1)
+
+
 class FakeBrain:
     answers = []
     last = None
@@ -123,7 +264,7 @@ class FakeBrain:
     async def stop(self):
         self.stopped = True
 
-    async def ask(self, text):
+    async def ask(self, text, restarting=None):
         self.asked.append(text)
         a = FakeBrain.answers.pop(0)
         if isinstance(a, Exception):
@@ -196,6 +337,62 @@ class TalkTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("TALK_FAILED (gone)", out)
         self.assertIsNone(self.call.ended)
         self.assertFalse(self.d.talking)
+
+    async def test_a_restart_plays_a_filler_unless_part_was_spoken(self):
+        got = []
+
+        async def ask(brain, text, restarting=None):
+            yield "Meta"
+            got.append(restarting())
+            yield "Oi, tudo bem por aqui. E "
+            got.append(restarting())
+            yield "aí?"
+
+        self.users = ["Oi"]
+        self.d._play_filler = mock.Mock()
+        with mock.patch.object(FakeBrain, "ask", ask):
+            out, _, _ = await self.d.cmd_talk("Oi!", wait=0.1)
+        self.assertEqual(got, [True, False])
+        self.d._play_filler.assert_called_once_with(self.call)
+        self.assertIn("VOICE: Oi, tudo bem por aqui. E aí?", out)
+
+    async def test_a_stuck_warm_up_doesnt_end_a_real_talk(self):
+        procs, tmp = [], self.tmp
+        spawn = asyncio.create_subprocess_exec
+
+        class Real(B.Brain):
+            def argv(self):
+                return [sys.executable, "-c", STUCK, str(tmp / "count"), "connecting", "1"]
+
+        async def spy(*a, **k):
+            procs.append(await spawn(*a, **k))
+            return procs[-1]
+
+        self.users = ["Oi, tchau [[BYE]]"]  # the fake echoes it, so the talk ends and stops the brain
+        self.d._play_filler = mock.Mock()
+        with (
+            mock.patch.object(D, "Brain", Real), mock.patch.object(B, "STATE_DIR", tmp),
+            mock.patch.object(B, "BUSY_WAIT", 0.3), mock.patch.object(asyncio, "create_subprocess_exec", spy),
+        ):  # fmt: skip
+            out, code, _ = await self.d.cmd_talk("Oi!", wait=1)
+        self.assertIn("VOICE: p1 (You just said to them: Oi!)", out)
+        self.assertNotIn("TALK_FAILED", out)
+        self.assertTrue(out.endswith("HUNG_UP (they said goodbye)"), out)
+        self.d._play_filler.assert_called_once_with(self.call)
+        self.assertEqual(len(procs), 2)
+        self.assertTrue(all(p.returncode is not None for p in procs))
+
+    async def test_hanging_up_while_claude_thinks_isnt_a_failure(self):
+        async def ask(brain, text, restarting=None):
+            self.call.ended = "they hung up"
+            raise B.BrainError("the talk was stopped")
+            yield
+
+        self.users = ["Oi"]
+        with mock.patch.object(FakeBrain, "ask", ask):
+            out, code, _ = await self.d.cmd_talk("Oi!", wait=1)
+        self.assertEqual(code, D.HUNG_UP)
+        self.assertNotIn("TALK_FAILED", out)
 
     async def test_a_call_with_a_friend_needs_to(self):
         self.call.uid = ME + 1

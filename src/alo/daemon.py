@@ -1887,7 +1887,16 @@ class Daemon:
             if not said and not told:  # woken by a result that was withdrawn meanwhile
                 out, code, commit = await listen(time.monotonic())
                 continue
-            answer = Answer(brain.ask("\n".join([*notes, *said])))
+
+            def restarting() -> bool:  # claude is stuck
+                if answer.done:
+                    return False
+                answer.raw = ""
+                if not call.listener.is_speaking():
+                    self._play_filler(call)
+                return True
+
+            answer = Answer(brain.ask("\n".join([*notes, *said]), restarting))
             notes = []
             asked = since = time.monotonic()
             first_piece = None
@@ -1905,6 +1914,8 @@ class Daemon:
             except BrainError as e:
                 if answer.spoken:
                     call.talk_log.append(f"VOICE: {answer.spoken}")
+                if call.ended:  # hanging up stops the brain
+                    return finish(f"HUNG_UP ({call.ended})", HUNG_UP)
                 return finish(f"TALK_FAILED ({e}); the call is still on: go on with `alo say`", ERROR)
             if first_piece:
                 self._timing(kind="talk_turn", brain_first_piece=first_piece - asked, tts_first_piece=(call.first_audio or first_piece) - first_piece)
