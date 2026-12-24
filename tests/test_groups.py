@@ -95,6 +95,11 @@ class GroupTest(T.DaemonTest):
         await d2._catch_up_groups()
         self.assertEqual((asked, [m["id"] for m in d2.inbox]), ([1001], [1002]))
 
+    def test_mention_only_for_members(self):
+        channel = SimpleNamespace(recipients=[SimpleNamespace(name="zed", id=5), SimpleNamespace(name="a_b.c", id=6)])
+        text = "@zed, @A_b.c. mail x@zed @zeddy @everyone"
+        self.assertEqual(self.d._mention(text, channel), "<@5>, <@6>. mail x@zed @zeddy @everyone")
+
     async def test_send_only_to_a_followed_group(self):
         self.assertEqual((await self.d.cmd_send("x", group="500"))[1], D.ERROR)
         await self.follow()

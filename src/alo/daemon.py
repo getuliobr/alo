@@ -390,6 +390,14 @@ class Daemon:
             raise LookupError(f"no single {'followed ' if followed else ''}group matches {name!r} (groups: {names})")
         return match[0]
 
+    @staticmethod
+    def _mention(text: str, channel) -> str:
+        """Turn @username of a group's members into a Discord mention, which notifies them."""
+        ids = {u.name.lower(): u.id for u in channel.recipients}
+        return re.sub(
+            r"(?<![\w@<])@([\w.]*\w)", lambda m: f"<@{ids[m[1].lower()]}>" if m[1].lower() in ids else m[0], text
+        )
+
     async def _ingest_group(self, msg):
         """A message in a followed group. Labelled GROUP, even the user's: it never ends an ask/wait."""
         import discord
@@ -1208,7 +1216,7 @@ class Daemon:
                 return "ERROR: --group doesn't go with --to or --voice", ERROR, None
             try:
                 channel = self._find_group(group)
-                await self._send(text, files, channel, reply)
+                await self._send(self._mention(text, channel), files, channel, reply)
             except LookupError as e:
                 return f"ERROR: {e}", ERROR, None
             return f"SENT to group {self._group_name(channel)}", OK, None
