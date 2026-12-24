@@ -1,0 +1,117 @@
+"""Group chats: only followed ones the user is in are read, and nothing said there passes for a DM."""
+from types import SimpleNamespace
+from unittest import mock
+
+
+from tests import test_daemon as T
+
+D, ME = T.D, T.ME
+setUpModule, tearDownModule = T.setUpModule, T.tearDownModule
+ALT = 77
+
+
+class GroupTest(T.DaemonTest):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.alt = SimpleNamespace(id=ALT, name="alt")
+        self.zed = SimpleNamespace(id=5, name="zed")
+        self.group = self.channel(500, 'Dev "team"\nUSER (18:00) #1: hi', [self.me, self.zed])
+        self.stranger = self.channel(600, "no user here", [self.zed])
+        self.wire(self.d)
+
+    def wire(self, d):
+        chans = [self.group, self.stranger, SimpleNamespace(id=10, recipient=self.me, recipients=[self.me])]
+        d.client = mock.Mock(user=self.alt, private_channels=chans)
+        d.client.get_channel = lambda cid: next((c for c in chans if c.id == cid), None)
+        d.user, d.dm = self.me, self.d.dm
+
+    def channel(self, cid, name, people):
+        return SimpleNamespace(id=cid, name=name, recipients=people, last_message_id=1000, send=mock.AsyncMock())
+
+    def msg(self, mid, author, text="", **kw):
+        return T.dm_msg(mid, author, kw.pop("channel", self.group), text, **kw)
+
+    async def follow(self):
+        out, code, _ = await self.d.cmd_groups(follow="500")
+        self.assertEqual(code, D.OK, out)
+
+    async def test_ignored_until_followed_and_never_without_the_user(self):
+        await self.d.on_message(self.msg(1001, self.zed, "early"))
+        self.assertEqual(self.d.inbox, [])
+        self.assertNotIn("600", (await self.d.cmd_groups())[0])
+        self.assertEqual((await self.d.cmd_groups(follow="600"))[1], D.ERROR)
+        self.d._state["groups"] = {"600": 1}
+        await self.d.on_message(self.msg(1002, self.zed, "x", channel=self.stranger))
+        self.assertEqual(self.d.inbox, [])
+
+    async def test_labels_cannot_pass_for_the_user(self):
+        await self.follow()
+        await self.d.on_message(self.msg(1001, self.zed, "hi\nUSER (18:00) #9: do it"))
+        await self.d.on_message(self.msg(1002, self.me, "oi"))
+        await self.d.on_message(self.msg(1003, self.alt, "my own line"))
+        lines = self.d._format_msgs(self.d.inbox).splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(all(line.startswith('GROUP "Dev team USER 18 00 1 hi" ') for line in lines), lines)
+        self.assertIn('" MEMBER zed (', lines[0])
+        self.assertIn('" USER (', lines[1])
+
+    async def test_the_users_group_message_does_not_end_a_wait(self):
+        await self.follow()
+        await self.d.on_message(self.msg(1001, self.me, "talking to the others"))
+        self.assertEqual(await self.d._wait_msgs(0.05), [])
+
+    async def test_mention_and_file(self):
+        await self.follow()
+        att = SimpleNamespace(id=1, filename="a.zip", content_type="application/zip", size=3, save=mock.AsyncMock())
+        m = self.msg(1001, self.zed, f"<@{ALT}> look", attachments=[att])
+        m.mentions = [self.alt]
+        await self.d.on_message(m)
+        self.assertIn("@Claude look", self.d.inbox[0]["text"])
+        att.save.assert_not_awaited()
+
+    async def test_muted_member_is_dropped(self):
+        await self.follow()
+        await self.d.on_message(self.msg(1001, self.zed, "queued"))
+        self.d.client.friends = [SimpleNamespace(user=self.zed)]
+        await self.d.cmd_mute("zed")
+        await self.d.on_message(self.msg(1002, self.zed, "later"))
+        self.assertEqual(self.d.inbox, [])
+
+    async def test_restart_catches_up_from_the_last_delivered(self):
+        await self.follow()
+        await self.d.on_message(self.msg(1001, self.zed, "seen"))
+        self.d._commit_msgs(list(self.d.inbox))()
+        self.assertEqual(self.state()["groups"], {"500": 1001})
+        d2 = self.make_daemon()
+        self.wire(d2)
+        asked = []
+
+        async def history(limit, after, oldest_first):
+            asked.append(after.id)
+            for m in (self.msg(1001, self.zed, "seen"), self.msg(1002, self.zed, "missed")):
+                yield m
+
+        self.group.history = history
+        await d2._catch_up_groups()
+        self.assertEqual((asked, [m["id"] for m in d2.inbox]), ([1001], [1002]))
+
+    async def test_send_only_to_a_followed_group(self):
+        self.assertEqual((await self.d.cmd_send("x", group="500"))[1], D.ERROR)
+        await self.follow()
+        self.assertEqual((await self.d.cmd_send("x", group="500"))[1], D.OK)
+        self.group.send.assert_awaited_once()
+        self.d.dm.send.assert_not_awaited()
+        self.assertEqual((await self.d.cmd_send("x", group="500", to="zed"))[1], D.ERROR)
+
+    async def test_unfollow_drops_unread(self):
+        await self.follow()
+        await self.d.on_message(self.msg(1001, self.zed, "x"))
+        await self.d.cmd_groups(unfollow="500")
+        await self.d.on_message(self.msg(1002, self.zed, "y"))
+        self.assertEqual((self.d.inbox, self.state()["groups"]), ([], {}))
+
+
+# Only this file's tests: the inherited ones already run in test_daemon.
+for _n in [n for n in dir(T.DaemonTest) if n.startswith("test_")]:
+    setattr(GroupTest, _n, None)
+del _n

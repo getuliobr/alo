@@ -210,7 +210,8 @@ class Utterance:
     pcm16: bytes  # 16 kHz mono s16le, for VAD/turn detection/STT
     started: float  # time.monotonic()
     ended: float
-    key: tuple[int, int]  # (utterance number, voiced frames): identifies this exact audio
+    key: tuple[int, int, int]  # (utterance number, voiced frames, speaker): identifies this exact audio
+    user_id: int = 0  # who said it
 
 
 class Listener:
@@ -231,7 +232,7 @@ class Listener:
         self._pre16: collections.deque[bytes] = collections.deque(maxlen=PRE_ROLL_FRAMES)
         self._cur16: list[bytes] = []
         self._utt_no = 0
-        self._checked: tuple[int, int] | None = None
+        self._checked: tuple[int, int, int] | None = None
         self.keep_packet_log = keep_packet_log
         self.utterances: queue.SimpleQueue[Utterance] = queue.SimpleQueue()
         self.packet_log: list[dict] = []
@@ -336,6 +337,9 @@ class Listener:
 
     # -- either thread -------------------------------------------------------------------------
 
+    def _key(self) -> tuple[int, int, int]:
+        return self._utt_no, self._voiced_frames, self.user_id
+
     def _maybe_close(self, now: float) -> None:
         if self._cur is None:
             return
@@ -352,7 +356,8 @@ class Listener:
                     b"".join(self._cur16[:end]),
                     self._started,
                     self._last_voiced,
-                    (self._utt_no, self._voiced_frames),
+                    self._key(),
+                    self.user_id,
                 )
             )
         else:
@@ -364,23 +369,23 @@ class Listener:
         with self._lock:
             self._maybe_close(time.monotonic())
 
-    def pause_snapshot(self) -> tuple[tuple[int, int], bytes] | None:
+    def pause_snapshot(self) -> tuple[tuple[int, int, int], bytes] | None:
         """At a short pause after new speech, return (key, 16 kHz audio so far) once per pause."""
         with self._lock:
             if self._cur is None or self._voiced_frames * FRAME_SECONDS < MIN_VOICED:
                 return None
             if time.monotonic() - self._last_voiced < PAUSE_CHECK:
                 return None
-            key = (self._utt_no, self._voiced_frames)
+            key = self._key()
             if self._checked == key:
                 return None
             self._checked = key
             return key, b"".join(self._cur16[: self._voiced_upto + TAIL_FRAMES])
 
-    def close_if(self, key: tuple[int, int]) -> bool:
+    def close_if(self, key: tuple[int, int, int]) -> bool:
         """End the current utterance now if no speech arrived since `key` was taken."""
         with self._lock:
-            if self._cur is not None and (self._utt_no, self._voiced_frames) == key:
+            if self._cur is not None and self._key() == key:
                 self._close()
                 return True
             return False
@@ -394,8 +399,9 @@ class Listener:
                 and time.monotonic() - self._last_voiced < 0.3
             )
 
-    def silence(self) -> float:
-        """Seconds since the last voiced frame of the open utterance (0 if none is open)."""
+    def silence(self, key=None) -> float:
+        """Seconds since the last voiced frame of the open utterance (0 if none is open). `key`
+        says whose, for a GroupListener; here there is only one speaker."""
         with self._lock:
             return time.monotonic() - self._last_voiced if self._cur is not None else 0.0
 
@@ -422,6 +428,80 @@ class Listener:
         s = f"packets={self.total_packets} empty={self.empty_packets} undecodable={self.decode_errors}"
         if self.dropped_short:
             s += f" short_noises={self.dropped_short}"
+        if self.callback_errors:
+            s += f" callback_errors={self.callback_errors}"
+        if self.stopped_error:
+            s += f" receive_stopped={self.stopped_error}"
+        return s
+
+
+class GroupListener:
+    """A group call: one Listener per person, so each utterance is known to be from one speaker
+    even when they talk over each other. Discord sends everyone's audio apart and says whose it is;
+    speech whose owner isn't known yet goes under user id 0."""
+
+    def __init__(self, *, new_vad, ignore, end_silence: float = END_SILENCE):
+        self._new_vad = new_vad
+        self._ignore = ignore  # () -> user ids never listened to (the alt itself, muted people)
+        self._end_silence = end_silence
+        self._people: dict[int, Listener] = {}
+        self.callback_errors = 0
+        self.stopped_error: str | None = None
+
+    @property
+    def end_silence(self) -> float:
+        return self._end_silence
+
+    @end_silence.setter
+    def end_silence(self, value: float) -> None:
+        self._end_silence = value
+        for one in self._all():
+            one.end_silence = value
+
+    attach = Listener.attach
+    _after = Listener._after
+    _on_packet_safe = Listener._on_packet_safe
+
+    def _on_packet(self, packet) -> None:
+        uid = packet.user_id or 0
+        if uid in self._ignore():
+            return
+        one = self._people.get(uid)
+        if one is None:
+            one = Listener(uid, vad=self._new_vad(), end_silence=self._end_silence)
+            self._people[uid] = one
+        one._on_packet(packet)
+
+    def _all(self) -> list[Listener]:
+        return list(self._people.values())  # a copy: the receive thread adds people
+
+    def poll(self) -> None:
+        for one in self._all():
+            one.poll()
+
+    def pause_snapshot(self):
+        """One person's pause per call; anyone else's comes on the next."""
+        return next((snap for one in self._all() if (snap := one.pause_snapshot())), None)
+
+    def close_if(self, key) -> bool:
+        one = self._people.get(key[2])
+        return one is not None and one.close_if(key)
+
+    def silence(self, key) -> float:
+        one = self._people.get(key[2])
+        return one.silence() if one is not None else 0.0
+
+    def barging_in(self) -> bool:
+        return any(one.barging_in() for one in self._all())
+
+    def is_speaking(self) -> bool:
+        return any(one.is_speaking() for one in self._all())
+
+    def drain(self) -> list[Utterance]:
+        return sorted((u for one in self._all() for u in one.drain()), key=lambda u: u.ended)
+
+    def stats(self) -> str:
+        s = f"speakers={len(self._people)} packets={sum(one.total_packets for one in self._all())}"
         if self.callback_errors:
             s += f" callback_errors={self.callback_errors}"
         if self.stopped_error:

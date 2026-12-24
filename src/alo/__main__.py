@@ -44,6 +44,7 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--wait", type=float, default=60, help="seconds to wait for their reply (default 60)")
     c.add_argument("--lang", help="voice language: en or pt (default: the language the user last spoke)")
     c.add_argument("--to", help="call another friend of the alt (username, display name or id) instead of the user")
+    c.add_argument("--group", help="join the call going on in a followed group chat (never starts one)")
 
     sy = sub.add_parser("say", help="in the active call: say TEXT, then return the user's reply")
     sy.add_argument("text", help="what to say ('-' reads stdin)")
@@ -77,6 +78,7 @@ def main(argv: list[str] | None = None) -> int:
     se.add_argument("text", help="message ('-' reads stdin)")
     se.add_argument("--file", action="append", default=[], help="attach a file (repeatable)")
     se.add_argument("--to", help="DM another friend of the alt instead of the user")
+    se.add_argument("--group", help="send to a followed group chat instead (name or id, see `alo groups`)")
     se.add_argument("--reply", help="reply to a message: the #id shown in events/inbox/history output (e.g. 4821) or 'last'")
     se.add_argument("--voice", action="store_true", help="send TEXT as a Discord voice message, spoken in the call voice (short messages)")
 
@@ -98,6 +100,11 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("inbox", help="print unread DMs from the user without waiting")
     hi = sub.add_parser("history", help="read-only: the last messages of the DM with the user, both sides, oldest first")
     hi.add_argument("-n", "--limit", type=int, default=20, help="how many (default 20, max 100)")
+    hi.add_argument("--group", help="read a followed group chat instead")
+    gr = sub.add_parser("groups", help="list the group chats shared with the user, or start/stop reading one")
+    gx = gr.add_mutually_exclusive_group()
+    gx.add_argument("--follow", metavar="NAME", help="read this group (name or id): its messages come through events/inbox")
+    gx.add_argument("--unfollow", metavar="NAME", help="stop reading it")
     vo = sub.add_parser("voice", help="show or switch the Reverb voice (preset name or .json path)")
     vo.add_argument("name", nargs="?", help="e.g. pt_male_standard, custom_pt_1, or a path")
     vo.add_argument("--lang", help="pt or en (default: the current language)")
@@ -123,6 +130,7 @@ def main(argv: list[str] | None = None) -> int:
     rc.add_argument("message", help="the digits after '#' in an events/inbox/history line (e.g. 4821), a full message id, or 'last'")
     rc.add_argument("emoji", help="a unicode emoji, e.g. 👍")
     rc.add_argument("--to", help="react in a friend's DM instead of the user's")
+    rc.add_argument("--group", help="react in a followed group chat")
     rc.add_argument("--remove", action="store_true", help="take the alt's reaction off instead")
     rp = sub.add_parser("replies", help="a friend's messages sent after the alt's last message to them")
     rp.add_argument("--to", required=True, help="friend username, display name or id")
@@ -157,7 +165,12 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "inbox":
         return client.request({"cmd": "inbox"}, 15)
     if cmd == "history":
-        return client.request({"cmd": "history", "limit": args.limit}, 60)  # the daemon clamps it to 1-100
+        req = {"cmd": "history", "limit": args.limit}  # the daemon clamps it to 1-100
+        if args.group:
+            req["group"] = args.group
+        return client.request(req, 60)
+    if cmd == "groups":
+        return client.request({"cmd": "groups", "follow": args.follow, "unfollow": args.unfollow}, 30)
     if cmd == "events":
         return client.events()
     if cmd == "send":
@@ -166,6 +179,8 @@ def main(argv: list[str] | None = None) -> int:
             req["to"] = args.to
         if args.reply:
             req["reply"] = args.reply
+        if args.group:
+            req["group"] = args.group
         if args.voice:
             req["voice"] = True  # only when set: a daemon running older code then still takes plain sends
         return client.request(req, 180 if args.voice else 60)  # the first voice message loads the TTS model
@@ -204,6 +219,8 @@ def main(argv: list[str] | None = None) -> int:
         req = {"cmd": "react", "message": args.message, "emoji": args.emoji}
         if args.to:
             req["to"] = args.to
+        if args.group:
+            req["group"] = args.group
         if args.remove:
             req["remove"] = True
         return client.request(req, 60)
@@ -216,6 +233,8 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "call":
         wait = min(args.wait, MAX_WAIT - args.ring)
         req = {"cmd": "call", "text": _text(args.text), "ring": args.ring, "wait": wait, "lang": args.lang, "to": args.to}
+        if args.group:
+            req["group"] = args.group
         return client.request(req, args.ring + wait + 120)
     if cmd == "say":
         wait = min(args.wait, MAX_WAIT)

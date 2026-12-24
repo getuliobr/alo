@@ -28,7 +28,7 @@ from .common import STATE_DIR, load_opus, require_config, voice_for
 from .stt import Transcriber, guess_lang
 from .tts import Speaker
 from .turn import SmartTurn, make_vad, pcm16_to_float
-from .voice import END_SILENCE, Listener, Utterance, play_pcm, play_stream, ring_and_wait, user_in_call, wait_encrypted
+from .voice import END_SILENCE, GroupListener, Listener, RingResult, Utterance, play_pcm, play_stream, ring_and_wait, user_in_call, wait_encrypted
 
 SOCK = STATE_DIR / "daemon.sock"
 LOCK = STATE_DIR / "daemon.lock"
@@ -68,6 +68,7 @@ HANDOFF_CLAIM = 15.0  # a request given to a CLI that never confirmed it goes ba
 CALL_IDLE_HANGUP = 10 * 60  # hang up if Claude sends no call command for this long
 HANGUP_DEBOUNCE = 2.0  # the user must be out of the call this long before we call it a hang-up
 DM_CHUNK = 1900
+GROUP_HOLD = 6.0  # in a group call, hand over what was said after this long even if someone is still talking
 HISTORY_MAX = 100  # `alo history`'s cap, and how far back --reply/react look for a message's #id
 CONFIRM_ANSWERS = {"✅": "CONFIRMED", "❌": "DECLINED"}  # `ask --confirm`: put on the question in this order
 # `ask --choices`: regional indicators 🇦 … 🇹; 20 is Discord's cap on distinct reactions per message.
@@ -112,10 +113,12 @@ class Heard:
     lang: str | None
     started: float
     ended: float
+    uid: int = 0  # who said it (only told apart in a group call)
 
 
 class Call:
-    def __init__(self, dm, uid: int, vc, listener: Listener):
+    def __init__(self, dm, uid: int, vc, listener: Listener | GroupListener, group: str | None = None):
+        self.group = group  # the group's name when this is a group call; `uid` is 0 then
         self.dm = dm
         self.uid = uid
         self.vc = vc
@@ -125,6 +128,7 @@ class Call:
         self.pending = 0  # utterances still being transcribed
         self.ended: str | None = None
         self.changed = asyncio.Condition()
+        self.user_uid = 0  # the user's id, set for a group call
         self.started = time.monotonic()
         self.last_activity = time.monotonic()
         self.left_since: float | None = None
@@ -138,6 +142,17 @@ class Call:
         self.said: list[str] = []  # their words since the last request handed over
         self.open: dict[str, str] = {}  # requests handed over under `alo talk` and not answered with `alo tell` yet
         self.talk_log: list[str] = []  # what was said under `alo talk` and hasn't reached the CLI yet
+
+    @property
+    def name(self) -> str:
+        return f"the group {self.group}" if self.group else self.dm.recipient.name
+
+    def label(self, uid: int) -> str:
+        """Who a line from this group call is from. Never plain USER, like the group's messages."""
+        if uid == self.user_uid:
+            return f'GROUP "{self.group}" USER'
+        who = next((u.name for u in self.dm.recipients if u.id == uid), "(unknown speaker)")
+        return f'GROUP "{self.group}" MEMBER {who}'
 
 
 class Daemon:
@@ -208,6 +223,7 @@ class Daemon:
             # it back the way startup does, or those DMs and friend requests are never seen.
             log.warning("gateway session restarted; catching up on what came in while disconnected")
             await self._catch_up()
+            await self._catch_up_groups()
             await self._catch_up_friend_requests()
             return
         self._ready_once = True
@@ -220,6 +236,7 @@ class Daemon:
         self.server = await asyncio.start_unix_server(self._handle, path=str(SOCK))
         os.chmod(SOCK, 0o600)
         asyncio.create_task(self._ticker())
+        await self._catch_up_groups()
         await self._catch_up_friend_requests()
         log.warning("ready as %s; reaching %s", self.client.user, self.user)
 
@@ -244,9 +261,26 @@ class Daemon:
             if msg.author.id == self.uid:
                 await self._ingest(msg)
 
+    async def _catch_up_groups(self):
+        """Messages in the followed groups since the last one Claude was given."""
+        import discord
+
+        for gid, last_seen in list(self._followed().items()):
+            channel = self.client.get_channel(int(gid))
+            if channel is None:
+                continue  # the alt left the group, or was removed
+            try:
+                async for msg in channel.history(limit=50, after=discord.Object(id=last_seen), oldest_first=True):
+                    await self.on_message(msg)
+            except Exception:
+                log.warning("couldn't catch up on group %s", gid, exc_info=True)
+
     async def on_message(self, msg):
         if msg.author.id in self._muted():
             return  # dropped before anything is read, downloaded or queued
+        if str(msg.channel.id) in self._followed():
+            await self._ingest_group(msg)
+            return
         held = self.asking.get(msg.author.id)
         if held is not None and self._ask_reply(msg):
             held.append(msg)  # the `ask --to` waiting on them returns it; queueing it too would deliver it twice
@@ -273,6 +307,93 @@ class Daemon:
     def _muted_name(self, uid: int) -> str:
         user = self.client.get_user(uid)
         return user.name if user is not None else str(uid)
+
+    # -- group chats ---------------------------------------------------------------------------
+
+    def _followed(self) -> dict[str, int]:
+        """Group chats Claude reads (`alo groups --follow`): channel id -> last message id delivered."""
+        return self._state.get("groups") or {}
+
+    def _groups(self) -> list:
+        """The alt's group chats that the user is in too; others are never listed, read or written to."""
+        return [c for c in self.client.private_channels if self._user_in_group(c)]
+
+    def _user_in_group(self, channel) -> bool:
+        return any(u.id == self.uid for u in getattr(channel, "recipients", None) or []) and not hasattr(channel, "recipient")
+
+    @staticmethod
+    def _group_name(channel) -> str:
+        """The group's name for a line's label. Any member can rename it, so it's cut down to plain
+        words: it must not be able to look like another line's label."""
+        name = getattr(channel, "name", None) or ", ".join(u.name for u in channel.recipients)
+        return " ".join(re.sub(r"[^\w .,&+-]", " ", name).split())[:40] or str(channel.id)
+
+    def _find_group(self, name: str, followed: bool = True):
+        """The one group matching a name or id; with `followed`, only among those Claude follows."""
+        groups = [c for c in self._groups() if not followed or str(c.id) in self._followed()]
+        key = name.strip().lower()
+        match = [c for c in groups if key in (str(c.id), self._group_name(c).lower())]
+        if len(match) != 1:
+            names = ", ".join(f"{self._group_name(c)} [{c.id}]" for c in groups) or "none"
+            raise LookupError(f"no single {'followed ' if followed else ''}group matches {name!r} (groups: {names})")
+        return match[0]
+
+    async def _ingest_group(self, msg):
+        """A message in a followed group. Labelled GROUP, even the user's: it never ends an ask/wait."""
+        import discord
+
+        if msg.author.id == self.client.user.id or not self._user_in_group(msg.channel):
+            return
+        if msg.id in self._delivered or any(m["id"] == msg.id for m in self.inbox):
+            return
+        if msg.type == discord.MessageType.call:
+            text = f'[started a call in the group; `alo call "..." --group "{self._group_name(msg.channel)}"` joins it]'
+        elif msg.type in (discord.MessageType.default, discord.MessageType.reply):
+            text = msg.content or ""
+            for u in getattr(msg, "mentions", None) or []:
+                shown = "@Claude" if u.id == self.client.user.id else f"@{u.name}"
+                text = text.replace(f"<@{u.id}>", shown).replace(f"<@!{u.id}>", shown)
+            # Files are untrusted, like a friend's: only images are saved.
+            notes = [await self._save_image(att, msg.id) for att in self._attachments(msg)]
+            notes += await self._sticker_images(msg) + await self._gif_previews(msg)
+            text = " ".join(filter(None, [await self._reply_context(msg), text, *self._extras(msg), *notes]))
+        else:
+            return  # joins, renames, pins
+        if msg.author.id in self._muted() or str(msg.channel.id) not in self._followed():
+            return  # muted or unfollowed while an image was being fetched
+        who = "USER" if msg.author.id == self.uid else f"MEMBER {msg.author.name}"
+        await self._add_inbox(
+            msg.id, text or "[empty message]", msg.created_at,
+            who=f'GROUP "{self._group_name(msg.channel)}" {who}', group=str(msg.channel.id),
+        )
+
+    async def cmd_groups(self, follow: str | None = None, unfollow: str | None = None):
+        """List the group chats shared with the user, or start/stop reading one."""
+        import discord
+
+        try:
+            if follow:
+                c = self._find_group(follow, followed=False)
+                if str(c.id) in self._followed():
+                    return f"ALREADY_FOLLOWING {self._group_name(c)}", OK, None
+                start = c.last_message_id or discord.utils.time_snowflake(dt.datetime.now(dt.timezone.utc))
+                self._state["groups"] = self._followed() | {str(c.id): start}
+                self._save_state()
+                return f"FOLLOWING {self._group_name(c)}", OK, None
+            if unfollow:
+                c = self._find_group(unfollow)
+                self._state["groups"] = {k: v for k, v in self._followed().items() if k != str(c.id)}
+                self._save_state()
+                self.inbox = [m for m in self.inbox if m.get("group") != str(c.id)]
+                return f"UNFOLLOWED {self._group_name(c)}", OK, None
+        except LookupError as e:
+            return f"ERROR: {e}", ERROR, None
+        lines = [
+            f"{self._group_name(c)} [{c.id}] ({'followed' if str(c.id) in self._followed() else 'not followed'}): "
+            + ", ".join(u.name for u in c.recipients)
+            for c in self._groups()
+        ]
+        return "\n".join(lines) or "NO_GROUPS", OK, None
 
     async def _ingest_other(self, msg):
         import discord
@@ -617,7 +738,8 @@ class Daemon:
         await self._add_inbox(msg.id, " ".join(parts) or "[empty message]", msg.created_at)
 
     async def _add_inbox(
-        self, msg_id: int, text: str, created: dt.datetime, who: str = "USER", reaction: dict | None = None
+        self, msg_id: int, text: str, created: dt.datetime, who: str = "USER", reaction: dict | None = None,
+        group: str | None = None,
     ):
         async with self.inbox_cond:
             # Startup catch-up and the live gateway can both deliver the same message. Dedupe by
@@ -628,6 +750,8 @@ class Daemon:
             entry = {"id": msg_id, "text": text, "at": _hhmm(created), "who": who}
             if reaction:
                 entry["reaction"] = reaction
+            if group:
+                entry["group"] = group
             self.inbox.append(entry)
             self.inbox.sort(key=lambda m: m["id"])
             if who == "USER":
@@ -660,7 +784,7 @@ class Daemon:
             self._drain(call)
             if not call.vc.is_connected():
                 await self._end_call(call, "dropped")
-            elif not user_in_call(call.dm, call.uid):
+            elif not self._someone_there(call):
                 call.left_since = call.left_since or now
                 if now - call.left_since >= HANGUP_DEBOUNCE:
                     await self._end_call(call, "hung_up")
@@ -670,12 +794,19 @@ class Daemon:
             if call.ended is None and self.active_requests == 0 and not playing and now - call.last_activity > CALL_IDLE_HANGUP:
                 await self._end_call(call, "idle")
                 try:
-                    await call.dm.send("(Claude hung up: the call was idle for 10 minutes.)")
+                    if not call.group:  # no notice to a whole group
+                        await call.dm.send("(Claude hung up: the call was idle for 10 minutes.)")
                 except Exception:
                     pass
         if (self.call is None or self.call.ended) and self.active_requests == 0 and now - self.last_request > IDLE_EXIT:
             log.warning("idle for %ss, exiting", IDLE_EXIT)
             self.stopping.set()
+
+    def _someone_there(self, call: Call) -> bool:
+        if not call.group:
+            return user_in_call(call.dm, call.uid)
+        members = call.dm.call.members if call.dm.call else []
+        return any(u.id != self.client.user.id for u in members)
 
     def _drain(self, call: Call) -> None:
         for utt in call.listener.drain():
@@ -718,7 +849,7 @@ class Daemon:
             return
         if call.ended or p < TURN_COMPLETE:
             return
-        wait = TURN_MIN_SILENCE - call.listener.silence()
+        wait = TURN_MIN_SILENCE - call.listener.silence(key)
         if wait > 0:
             await asyncio.sleep(wait)
         if call.listener.close_if(key):  # only if no new speech arrived meanwhile
@@ -729,7 +860,7 @@ class Daemon:
         text, lang = "", None
         task = call.spec.pop(utt.key, None)
         reused = task is not None
-        for k in [k for k in call.spec if k[0] <= utt.key[0]]:
+        for k in [k for k in call.spec if k[0] <= utt.key[0] and k[2:] == utt.key[2:]]:
             call.spec.pop(k, None)  # stale guesses for earlier audio of this utterance
         conf = 0.0
         try:
@@ -765,10 +896,11 @@ class Daemon:
         async with call.changed:
             call.pending -= 1
             if text:
-                call.heard.append(Heard(text, lang, utt.started, utt.ended))
+                call.heard.append(Heard(text, lang, utt.started, utt.ended, getattr(utt, "user_id", 0)))
                 # Switch the voice's language only on a clear, longer sentence from the user.
                 clear = conf > 0.67 and len(text) >= 15 and utt.ended - utt.started >= 1.2
-                if call.uid == self.uid and lang in langs and clear:
+                speaker = utt.user_id if call.group else call.uid
+                if speaker == self.uid and lang in langs and clear:
                     self.lang = lang
             call.changed.notify_all()
 
@@ -896,6 +1028,9 @@ class Daemon:
         def commit():
             ids = {m["id"] for m in msgs}
             self.inbox = [m for m in self.inbox if m["id"] not in ids]
+            for m in msgs:
+                if m.get("group") in self._followed():
+                    self._state["groups"][m["group"]] = max(self._state["groups"][m["group"]], m["id"])
             if msgs:
                 self._mark_delivered(ids)
 
@@ -1012,8 +1147,18 @@ class Daemon:
                 pass
 
     async def cmd_send(
-        self, text: str, files: list[str] | None = None, to: str | None = None, reply: str | None = None, voice: bool = False
+        self, text: str, files: list[str] | None = None, to: str | None = None, reply: str | None = None, voice: bool = False,
+        group: str | None = None,
     ):
+        if group:
+            if to or voice:
+                return "ERROR: --group doesn't go with --to or --voice", ERROR, None
+            try:
+                channel = self._find_group(group)
+                await self._send(text, files, channel, reply)
+            except LookupError as e:
+                return f"ERROR: {e}", ERROR, None
+            return f"SENT to group {self._group_name(channel)}", OK, None
         if voice:
             return await self._send_voice(text, files, to, reply)
         try:
@@ -1052,7 +1197,7 @@ class Daemon:
             return f"ERROR: voice message failed: {e}", ERROR, None
         return "SENT" + (f" to {user.name}" if to else ""), OK, None
 
-    async def cmd_react(self, message: str, emoji: str, to: str | None = None, remove: bool = False):
+    async def cmd_react(self, message: str, emoji: str, to: str | None = None, remove: bool = False, group: str | None = None):
         """React with a unicode emoji to a message in the user's DM (or a friend's, with `to`), found the
         way --reply finds it. `remove` takes the alt's reaction off instead."""
         import discord
@@ -1061,7 +1206,7 @@ class Daemon:
         if not emoji or emoji.isascii() or any(c in emoji for c in "<>:") or any(c.isspace() for c in emoji):
             return f"ERROR: {emoji!r} isn't a unicode emoji: give the emoji itself, e.g. 👍 (custom emoji aren't supported)", ERROR, None
         try:
-            _, dm = await self._target(to)
+            dm = self._find_group(group) if group else (await self._target(to))[1]
             msg = dm.get_partial_message(await self._resolve_reply(dm, message, "react"))
         except LookupError as e:
             return f"ERROR: {e}", ERROR, None
@@ -1242,19 +1387,23 @@ class Daemon:
             lines.append(f"CALLEE {user.name} ({_hhmm(m.created_at)}) #{str(m.id)[-4:]}: {body}")
         return "\n".join(lines), OK, None
 
-    async def cmd_history(self, limit: int = 20):
+    async def cmd_history(self, limit: int = 20, group: str | None = None):
         """The last `limit` messages of the DM with the user, both sides, oldest first, read from
         Discord: for when a message seems lost. Strictly read-only: nothing is downloaded,
         transcribed, queued or marked read, and no state changes. The user's DM only: friends'
-        older history stays unread (see `replies`)."""
+        older history stays unread (see `replies`). With `group`, a followed group chat instead."""
         import discord
 
         limit = max(1, min(int(limit), HISTORY_MAX))
         try:
+            channel = self._find_group(group) if group else self.dm
+        except LookupError as e:
+            return f"ERROR: {e}", ERROR, None
+        try:
             # The whole window --reply/react search (newest first), so the #ids printed are unique there.
-            recent = [m async for m in self.dm.history(limit=HISTORY_MAX)]
+            recent = [m async for m in channel.history(limit=HISTORY_MAX)]
         except discord.HTTPException as e:
-            return f"ERROR: couldn't read the DM from Discord: {e}", ERROR, None
+            return f"ERROR: couldn't read the messages from Discord: {e}", ERROR, None
         if not recent:
             return "NO_MESSAGES", OK, None
         shown = list(reversed(recent[:limit]))
@@ -1265,11 +1414,11 @@ class Daemon:
         fmt = "%H:%M" if all(m.created_at.astimezone().date() == today for m in shown) else "%d/%m %H:%M"
         n = len(shown)
         lines = [
-            f"HISTORY: last {n} message{'s' * (n != 1)} in the DM with {self.user.name}, oldest first. "
+            f"HISTORY: last {n} message{'s' * (n != 1)} in {f'the group {self._group_name(channel)}' if group else f'the DM with {self.user.name}'}, oldest first. "
             "Past messages, not new requests."
         ]
         for m in shown:
-            who = labels.get(m.author.id) or f"OTHER {m.author.name}"
+            who = labels.get(m.author.id) or f"{'MEMBER' if group else 'OTHER'} {m.author.name}"
             when = m.created_at.astimezone().strftime(fmt)
             lines.append(f"{who} ({when}) #{short[m.id]}: {self._history_body(m, known, labels)}")
         return "\n".join(lines), OK, None
@@ -1509,8 +1658,13 @@ class Daemon:
         lines = []
         # Only the configured user's speech is labelled USER; anyone else called with --to is
         # labelled by name so their words are never mistaken for the user's instructions.
-        who = "USER" if call.uid == self.uid else f"CALLEE {call.dm.recipient.name}"
-        for h in call.heard[call.consumed : n]:
+        who = "USER" if call.group or call.uid == self.uid else f"CALLEE {call.dm.recipient.name}"
+        unread = call.heard[call.consumed : n]
+        if call.group:  # people talk over each other: put it back in the order they spoke
+            unread = sorted(unread, key=lambda h: h.started)
+        for h in unread:
+            if call.group:
+                who = call.label(h.uid)
             tag = " (said before your last line)" if since is not None and h.ended < since else ""
             lang = f" [{h.lang}]" if h.lang else ""
             lines.append(f"{who}{lang}{tag}: {h.text}")
@@ -1536,6 +1690,11 @@ class Daemon:
                 speaking = call.listener.is_speaking()
                 if fresh and not speaking and call.pending == 0:
                     break
+                if call.group and call.pending == 0:
+                    # In a group someone may always be talking: don't hold what was said for long.
+                    waiting = [h.ended for h in call.heard[call.consumed :] if h.ended >= since]
+                    if waiting and time.monotonic() - min(waiting) >= GROUP_HOLD:
+                        break
                 if wake and wake() and not speaking and call.pending == 0 and time.monotonic() - begun >= TELL_PAUSE:
                     woken = True
                     break
@@ -1610,7 +1769,8 @@ class Daemon:
         self._save_state()
         # What they sent that's still unread goes too.
         labels = {f"CALLEE {user.name}", f"FRIEND_REQUEST {user.name}"}
-        self.inbox = [m for m in self.inbox if m["who"] not in labels]
+        member = f'" MEMBER {user.name}'
+        self.inbox = [m for m in self.inbox if m["who"] not in labels and not m["who"].endswith(member)]
         return f"MUTED {user.name}", OK, None
 
     async def cmd_unmute(self, name: str):
@@ -1634,11 +1794,21 @@ class Daemon:
         self._save_state()
         return f"UNMUTED {shown}", OK, None
 
-    async def cmd_call(self, text: str, ring: float = 45, wait: float = 60, lang: str | None = None, to: str | None = None):
+    async def cmd_call(self, text: str, ring: float = 45, wait: float = 60, lang: str | None = None, to: str | None = None, group: str | None = None):
         from discord.ext.native_voice import VoiceClient
 
+        user = None
         try:
-            user, dm = await self._target(to)
+            if group:
+                if to:
+                    return "ERROR: --group doesn't go with --to", ERROR, None
+                dm = self._find_group(group)
+                name = self._group_name(dm)
+                if not dm.call or not dm.call.members:
+                    # Starting one would ring everybody's phone.
+                    return f"NO_CALL (nobody is in a call in {name}; the alt only joins one that's going on)", NO_ANSWER, None
+            else:
+                user, dm = await self._target(to)
         except LookupError as e:
             return f"ERROR: {e}", ERROR, None
         async with self.call_lock:
@@ -1652,17 +1822,22 @@ class Daemon:
             render = asyncio.create_task(self._prepare_opening(text, lang))
             vc = call = None
             try:
-                vc = await dm.connect(cls=VoiceClient, timeout=30)
-                result = await ring_and_wait(dm, user.id, ring)
+                vc = await dm.connect(cls=VoiceClient, timeout=30, **({"ring": False} if group else {}))
+                result = RingResult("answered", False, 0) if group else await ring_and_wait(dm, user.id, ring)
                 if result.outcome != "answered":
                     await self._stop_ringing(dm)
                     await vc.disconnect(force=True)
                     hint = "" if result.saw_ringing else f" Discord never showed {user.name} as ringing."
                     return f"{result.outcome.upper()} after {result.waited:.0f}s.{hint}", NO_ANSWER, None
 
-                listener = Listener(user.id, vad=make_vad(), end_silence=END_SILENCE)
+                if group:
+                    listener = GroupListener(new_vad=make_vad, ignore=lambda: self._muted() | {self.client.user.id})
+                else:
+                    listener = Listener(user.id, vad=make_vad(), end_silence=END_SILENCE)
                 listener.attach(vc)
-                call = self.call = Call(dm, user.id, vc, listener)
+                call = Call(dm, 0 if group else user.id, vc, listener, name if group else None)
+                call.user_uid = self.uid
+                self.call = call
                 if not await wait_encrypted(vc):
                     log.warning("DAVE not ready after 6s; speaking anyway")
                 pcm = await render
@@ -1673,7 +1848,8 @@ class Daemon:
                 if call is not None:
                     await self._end_call(call, "failed to start")
                 else:
-                    await self._stop_ringing(dm)
+                    if not group:
+                        await self._stop_ringing(dm)
                     if vc is not None:
                         try:
                             await vc.disconnect(force=True)
@@ -1686,6 +1862,9 @@ class Daemon:
             if not await self._speak(call, pcm):
                 return f"HUNG_UP ({call.ended})", HUNG_UP, None
             out, code, commit = await self._collect_reply(call, since, wait)
+            if group:
+                there = ", ".join(u.name for u in dm.call.members if u.id != self.client.user.id) if dm.call else ""
+                return f"JOINED {name} (in the call: {there})\n{out}", code, commit
             who = "" if user.id == self.uid else f" ({user.name})"
             return f"ANSWERED{who} after {result.waited:.0f}s\n{out}", code, commit
 
@@ -1745,7 +1924,7 @@ class Daemon:
             return f"ERROR: {e}", ERROR, None
         friend = None if user.id == self.uid else user.name
         if call is not None and call.uid != user.id:
-            return f"ERROR: the current call is with {call.dm.recipient.name}, not {user.name}: pass the right --to", ERROR, None
+            return f"ERROR: the current call is with {call.name}, not {user.name}: pass the right --to", ERROR, None
         if call is None and not text:
             return "NOT_IN_CALL (give an opening line to ring the user)", HUNG_UP, None
         brain = call.brain if call else None
@@ -1857,7 +2036,7 @@ class Daemon:
         else:
             uid = self.uid
         if uid != call.uid:
-            return f"ERROR: the current call is with {call.dm.recipient.name}: pass the right --to", ERROR, None
+            return f"ERROR: the current call is with {call.name}: pass the right --to", ERROR, None
         hid = (answers or next(iter(call.open), "")).lstrip("#")
         if answers and hid not in call.open:
             return f"ERROR: no open request #{hid} (open: {', '.join('#' + h for h in call.open) or 'none'})", ERROR, None
@@ -2062,6 +2241,7 @@ class Daemon:
             f"alt: {self.client.user} -> user: {self.user} ({self.uid})",
             f"daemon up {int(time.monotonic() - self.started_at)}s; unread DMs: {len(self.inbox)}",
             *([f"muted: {', '.join(sorted(map(self._muted_name, self._muted())))}"] if self._muted() else []),
+            *([f"groups followed: {len(self._followed())}"] if self._followed() else []),
             f"speaking language: {self.lang or 'en (default)'}; tts: {self.speaker.engine}"
             + ("" if self.speaker.engine == "reverb" else f" (voice {voice_for(self.lang, self.cfg)})"),
             f"speech recognition: {self.stt.engine}; "
@@ -2072,7 +2252,7 @@ class Daemon:
             lines.append(f"playing: {call.music.src.title}")
         if call:
             lines.append(
-                f"in a call with {call.dm.recipient} for {int(time.monotonic() - call.started)}s; unread lines: {len(call.heard) - call.consumed}; "
+                f"in a call with {call.name if call.group else call.dm.recipient} for {int(time.monotonic() - call.started)}s; unread lines: {len(call.heard) - call.consumed}; "
                 f"{call.listener.stats()}"
             )
         else:
