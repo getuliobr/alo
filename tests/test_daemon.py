@@ -1356,6 +1356,45 @@ class MuteTest(unittest.IsolatedAsyncioTestCase):
         await self.d.on_message(self.forward(505, self.friend, self.fdm, snap_embeds=[emb]))
         self.assertEqual(self.d.inbox[-1]["text"], "[forwarded message] [embed: Vídeo engraçado]")
 
+    async def test_sticker_images_are_saved_for_the_user_and_friends(self):
+        png = b"\x89PNG\r\n\x1a\n" + b"0" * 20
+        sticker = SimpleNamespace(name="me", url="https://cdn.discordapp.com/stickers/1.png")
+        self.d._download = mock.AsyncMock(return_value=png)
+        with mock.patch.object(D, "_image_dir", return_value=self.tmp):
+            for mid, who, channel in ((510, self.me, self.d.dm), (511, self.friend, self.fdm)):
+                msg = dm_msg(mid, who, channel)
+                msg.stickers = [sticker]
+                await self.d.on_message(msg)
+                text = self.d.inbox[-1]["text"]
+                self.assertTrue(text.startswith("[sticker: me] [sticker image saved to "), text)
+                self.assertEqual(Path(text.split("saved to ")[1].rstrip("]")).read_bytes(), png)
+            await self.d.on_message(self.forward(512, self.friend, self.fdm, snap_stickers=[sticker]))
+            self.assertIn("[sticker: me] [sticker image saved to ", self.d.inbox[-1]["text"])
+
+    async def test_stickers_that_cant_be_shown_are_still_named(self):
+        lottie = SimpleNamespace(name="wumpus", url="https://cdn.discordapp.com/stickers/2.json")
+        big = SimpleNamespace(name="big", url="https://cdn.discordapp.com/stickers/3.png")
+        fake = SimpleNamespace(name="fake", url="https://cdn.discordapp.com/stickers/4.png")
+        gone = SimpleNamespace(name="gone", url="https://cdn.discordapp.com/stickers/5.png")
+        self.d._download = mock.AsyncMock(side_effect=[None, b"<html>", OSError("404")])
+        msg = dm_msg(513, self.me, self.d.dm)
+        msg.stickers = [lottie, big, fake, gone]
+        with mock.patch.object(D, "_image_dir", return_value=self.tmp):
+            await self.d.on_message(msg)
+        self.assertEqual(self.d._download.await_count, 3)  # the Lottie one isn't downloaded
+        self.assertEqual(
+            self.d.inbox[-1]["text"],
+            "[sticker: wumpus] [sticker: big] [sticker: fake] [sticker: gone] "
+            "[sticker image over the size limit; skipped] [file claimed to be an image but isn't; discarded] "
+            "[sticker image: download failed: 404]")
+        self.assertEqual(list(self.tmp.glob("513_*")), [])
+
+    async def test_a_reply_to_a_sticker_quotes_its_name(self):
+        orig = dm_msg(514, self.me, self.d.dm)
+        orig.stickers = [SimpleNamespace(name="me")]
+        reply = dm_msg(515, self.me, self.d.dm, "você na foto?")
+        self.assertEqual(self.d._replying_to(reply, orig), '[replying to their own message: "[sticker: me]"]')
+
     async def test_users_forward_is_read_too(self):
         await self.d.on_message(self.forward(506, self.me, self.d.dm, "manda isso pro zeedy"))
         self.assertEqual(self.d.inbox[-1], {"id": 506, "text": '[forwarded: "manda isso pro zeedy"]', "at": D._hhmm(NOW), "who": "USER"})

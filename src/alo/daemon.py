@@ -291,7 +291,7 @@ class Daemon:
             text = " ".join([text] + self._extras(msg)).strip()
             # A friend's files are untrusted: only images are saved (to be looked at), nothing else.
             notes = [await self._save_image(att, msg.id) for att in self._attachments(msg)]
-            notes += await self._gif_previews(msg)
+            notes += await self._sticker_images(msg) + await self._gif_previews(msg)
             text = " ".join([text] + notes).strip()
         if msg.author.id in self._muted():
             return  # muted while the reply context or an image was being fetched
@@ -346,35 +346,53 @@ class Daemon:
                 embeds += list(snap.embeds or [])
         if not embeds:
             return []
-        import aiohttp
-
         notes = []
         for i, emb in enumerate(embeds):
             url = (emb.thumbnail and emb.thumbnail.proxy_url) or (emb.thumbnail and emb.thumbnail.url) \
                 or (emb.image and emb.image.proxy_url) or (emb.image and emb.image.url)
-            if not url:
-                continue
-            try:
-                async with aiohttp.ClientSession() as http:
-                    async with http.get(url, timeout=aiohttp.ClientTimeout(total=15)) as r:
-                        data = bytearray()  # read(n) returns only what has arrived so far: loop to the end
-                        async for chunk in r.content.iter_chunked(65536):
-                            data += chunk
-                            if len(data) > IMAGE_MAX_BYTES:
-                                break
-                        data = bytes(data)
-                if len(data) > IMAGE_MAX_BYTES:
-                    notes.append("[GIF preview over the size limit; skipped]")
-                    continue
-                path = _image_dir() / f"{msg.id}_preview{i}.img"
-                path.write_bytes(data)
-                head = data[:12]
-                ext = ".png" if head.startswith(b"\x89PNG") else ".jpg" if head.startswith(b"\xff\xd8") else ".gif" if head.startswith(b"GIF8") else ".webp"
-                path = path.rename(path.with_suffix(ext))
-                notes.append((await self._checked_image(path)).replace("[image", "[GIF preview", 1))
-            except Exception as e:
-                notes.append(f"[GIF preview: download failed: {e}]")
+            if url:
+                notes.append(await self._fetch_image(url, f"{msg.id}_preview{i}", "GIF preview"))
         return notes
+
+    async def _sticker_images(self, msg) -> list[str]:
+        """Save the picture of each sticker (in the message or in one it forwards). Lottie stickers
+        are vector animations, not images, so they're only named (see `_extras`)."""
+        stickers = list(getattr(msg, "stickers", None) or [])
+        for snap in self._snapshots(msg):
+            stickers += list(snap.stickers or [])
+        notes = []
+        for i, st in enumerate(stickers):
+            url = getattr(st, "url", None)
+            if url and not url.endswith(".json"):
+                notes.append(await self._fetch_image(url, f"{msg.id}_sticker{i}", "sticker image"))
+        return notes
+
+    async def _download(self, url: str) -> bytes | None:
+        """The bytes at `url`, or None if they're over the image size limit."""
+        import aiohttp
+
+        async with aiohttp.ClientSession() as http:
+            async with http.get(url, timeout=aiohttp.ClientTimeout(total=15)) as r:
+                r.raise_for_status()
+                data = bytearray()  # read(n) returns only what has arrived so far: loop to the end
+                async for chunk in r.content.iter_chunked(65536):
+                    data += chunk
+                    if len(data) > IMAGE_MAX_BYTES:
+                        return None
+                return bytes(data)
+
+    async def _fetch_image(self, url: str, stem: str, what: str) -> str:
+        """Download an image to look at (checked, private, purged). `what` names it in the note."""
+        try:
+            data = await self._download(url)
+            if data is None:
+                return f"[{what} over the size limit; skipped]"
+            ext = ".png" if data.startswith(b"\x89PNG") else ".jpg" if data.startswith(b"\xff\xd8") else ".gif" if data.startswith(b"GIF8") else ".webp"
+            path = _image_dir() / f"{stem}{ext}"
+            path.write_bytes(data)
+            return (await self._checked_image(path)).replace("[image", f"[{what}", 1)
+        except Exception as e:
+            return f"[{what}: download failed: {e}]"
 
     async def on_relationship_add(self, rel):
         """Someone sent the alt a friend request: tell Claude (once per person). Never accepted here.
@@ -537,7 +555,10 @@ class Daemon:
             whose = "their own message"
         else:
             whose = orig.author.name
-        body = " ".join((orig.content or "").split()) or (f"[{len(orig.attachments)} attachment(s)]" if orig.attachments else "[no text]")
+        body = " ".join((orig.content or "").split())
+        if not body:
+            named = " ".join(f"[sticker: {st.name}]" for st in getattr(orig, "stickers", None) or [])
+            body = named or (f"[{len(orig.attachments)} attachment(s)]" if orig.attachments else "[no text]")
         if len(body) > 120:
             body = body[:117] + "..."
         return f'[replying to {whose}: "{body}"]'
@@ -592,7 +613,7 @@ class Daemon:
                     parts.append(f"[voice message saved to {path}; transcription failed: {e}]")
             else:
                 parts.append(f"[attachment saved to {path}]")
-        parts += await self._gif_previews(msg)
+        parts += await self._sticker_images(msg) + await self._gif_previews(msg)
         await self._add_inbox(msg.id, " ".join(parts) or "[empty message]", msg.created_at)
 
     async def _add_inbox(
@@ -1216,7 +1237,7 @@ class Daemon:
         lines = []
         for m in reversed(theirs[:limit]):
             # Images are saved like a live friend message's (checked, private, purged); other files are only named.
-            notes = [await self._save_image(att, m.id) for att in self._attachments(m)]
+            notes = [await self._save_image(att, m.id) for att in self._attachments(m)] + await self._sticker_images(m)
             body = " ".join([" ⏎ ".join((m.content or "").splitlines())] + self._extras(m) + notes).strip()
             lines.append(f"CALLEE {user.name} ({_hhmm(m.created_at)}) #{str(m.id)[-4:]}: {body}")
         return "\n".join(lines), OK, None
