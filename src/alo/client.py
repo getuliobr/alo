@@ -9,8 +9,7 @@ import subprocess
 import sys
 import time
 
-from .daemon import LOG, SOCK
-from .common import STATE_DIR
+from .common import LOG, SOCK, STATE_DIR
 
 START_TIMEOUT = 60
 
@@ -51,8 +50,6 @@ def _alive(pid: int) -> bool:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
-    except PermissionError:
-        return True
     return True
 
 
@@ -65,7 +62,6 @@ def _spawn_daemon(argv: list[str] | None = None) -> tuple[int, int | None]:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=logf,
-            env=os.environ.copy(),
             text=True,
             timeout=15,
         ).stdout.split()

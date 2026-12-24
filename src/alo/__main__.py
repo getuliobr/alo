@@ -258,7 +258,7 @@ def main(argv: list[str] | None = None) -> int:
         wait = min(args.wait, MAX_WAIT)
         return client.request({"cmd": "listen", "wait": wait}, wait + 60)
     if cmd == "hangup":
-        return client.request({"cmd": "hangup", "text": args.text, "lang": args.lang}, 120)
+        return client.request({"cmd": "hangup", "text": _text(args.text), "lang": args.lang}, 120)
     return 1
 
 

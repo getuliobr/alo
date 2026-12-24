@@ -166,15 +166,6 @@ class Transcriber:
     # -- audio formats --------------------------------------------------------------------------
 
     @staticmethod
-    def _pcm48_to_16k(pcm: bytes):
-        import numpy as np
-        from scipy.signal import resample_poly
-
-        x = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
-        x = x.reshape(-1, 2).mean(axis=1)
-        return resample_poly(x, 1, 3).astype(np.float32)
-
-    @staticmethod
     def _file_to_16k(path: str):
         import numpy as np
 
@@ -184,10 +175,6 @@ class Transcriber:
             capture_output=True,
         )
         return np.frombuffer(out.stdout, dtype=np.int16).astype(np.float32) / 32768.0
-
-    def _run_pcm(self, pcm: bytes, lang: str | None) -> tuple[str, str | None]:
-        text, detected, _ = self._scored(self._pcm48_to_16k(pcm), lang)
-        return text, detected
 
     def _run_pcm16(self, pcm16: bytes, lang: str | None) -> tuple[str, str | None, float]:
         import numpy as np
@@ -205,19 +192,22 @@ class Transcriber:
         return text, detected
 
     def _warm(self) -> None:
+        if not self._loaded:
+            self._pass()
+
+    def _pass(self) -> None:
         import numpy as np
 
-        if not self._loaded:
-            self._scored(np.zeros(SR, dtype=np.float32), "en")
+        self._scored(np.zeros(SR, dtype=np.float32), "en")
 
     # -- async API ------------------------------------------------------------------------------
 
     async def warm(self) -> None:
         await mlx_worker.run(self._warm)
 
-    async def pcm(self, pcm: bytes, lang: str | None = None) -> tuple[str, str | None]:
-        """48 kHz stereo s16le -> (text, language)."""
-        return await mlx_worker.run(self._run_pcm, pcm, lang)
+    async def wake(self) -> None:
+        """One pass over a second of silence, even when loaded: touches the weights again."""
+        await mlx_worker.run(self._pass)
 
     async def pcm16(self, pcm16: bytes, lang: str | None = None) -> tuple[str, str | None, float]:
         """16 kHz mono s16le -> (text, language or None, confidence 0-1)."""

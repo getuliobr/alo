@@ -19,7 +19,6 @@ import os
 import re
 import subprocess
 import tempfile
-import threading
 from pathlib import Path
 
 from .common import BYTES_PER_SECOND, CHANNELS, SAMPLE_RATE, STATE_DIR, voice_for
@@ -190,7 +189,6 @@ class Speaker:
             self.reverb = Reverb(self.cfg.get("reverb_voices"))
         elif engine == "reverb":
             log.warning("Reverb requested but its model isn't downloaded; using macOS say")
-        self._lock = threading.Lock()
         self._failed = False
 
     @property

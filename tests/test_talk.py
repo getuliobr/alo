@@ -10,7 +10,7 @@ from unittest import mock
 
 from alo import brain as B
 from alo import daemon as D
-from tests.test_daemon import DaemonTest as Base
+from tests import test_daemon
 from tests.test_daemon import ME, FakeReader, FakeWriter, setUpModule, tearDownModule  # noqa: F401
 import unittest
 
@@ -274,11 +274,14 @@ class FakeBrain:
 
 
 class TalkTest(unittest.IsolatedAsyncioTestCase):
-    make_daemon = Base.make_daemon
-    fake_call = Base.fake_call
+    make_daemon = test_daemon.DaemonTest.make_daemon
+    fake_call = test_daemon.DaemonTest.fake_call
 
     async def asyncSetUp(self):
-        await Base.asyncSetUp(self)
+        await test_daemon.DaemonTest.asyncSetUp(self)
+        p = mock.patch.object(D, "TALK_MIN", 0.5)
+        p.start()
+        self.addCleanup(p.stop)
         for name, value in {"Brain": FakeBrain, "play_stream": self.play}.items():
             p = mock.patch.object(D, name, value)
             p.start()

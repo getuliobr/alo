@@ -24,15 +24,13 @@ from pathlib import Path
 
 from . import mlx_worker, music, voicemsg
 from .brain import Answer, Brain, BrainError, system_prompt
-from .common import STATE_DIR, load_opus, require_config, voice_for
+from .common import LOG, SOCK, STATE_DIR, load_opus, require_config, voice_for
 from .stt import Transcriber, guess_lang
 from .tts import Speaker
 from .turn import SmartTurn, make_vad, pcm16_to_float
 from .voice import END_SILENCE, GroupListener, Listener, RingResult, Utterance, play_pcm, play_stream, ring_and_wait, user_in_call, wait_encrypted
 
-SOCK = STATE_DIR / "daemon.sock"
 LOCK = STATE_DIR / "daemon.lock"
-LOG = STATE_DIR / "daemon.log"
 STATE_FILE = STATE_DIR / "state.json"
 TIMINGS = STATE_DIR / "timings.jsonl"  # per-turn latency breakdown, to see where call delay comes from
 ATTACH_DIR = STATE_DIR / "attachments"
@@ -64,6 +62,10 @@ GIF_LINK = re.compile(r"https?://(?:www\.)?(?:tenor\.com|giphy\.com|media\.giphy
 IDLE_EXIT = 2 * 3600  # daemon exits after this long with no requests and no call
 TALK_WORK_WAIT = 300.0  # silence `alo talk` allows while a request made on the call is still being worked on
 TELL_PAUSE = 1.5  # quiet after Claude's line before `alo tell` may bring up a result
+CATCH_UP_MAX = 500  # messages read back per chat after a restart or a reconnect
+CATCH_UP_RETRY = (5, 30, 120)  # seconds between tries when reading the user's DM back fails
+ASK_CLAIM = 15.0  # an `ask --to` reply its CLI never confirmed goes to `alo events` after this long
+TALK_MIN = 5.0  # `alo talk` resumes the conversation for at least this long
 HANDOFF_CLAIM = 15.0  # a request given to a CLI that never confirmed it goes back to the queue after this long
 CALL_IDLE_HANGUP = 10 * 60  # hang up if Claude sends no call command for this long
 HANGUP_DEBOUNCE = 2.0  # the user must be out of the call this long before we call it a hang-up
@@ -80,7 +82,7 @@ TURN_MIN_SILENCE = 0.5  # even then, wait this long after the last word: people 
 FILLER_AFTER = 1.0  # play the "hmm" only if Claude hasn't started answering after this long
 MIN_CONFIDENCE = 0.45  # transcripts below this (0-1) are treated as noise
 TURN_FALLBACK = 1.2  # silence that ends a turn when Smart Turn thinks the user isn't done
-# Short sounds played the moment the user's turn ends, so the line isn't silent while Claude thinks.
+# Short sounds played FILLER_AFTER seconds after the user's turn ends, so the line isn't silent while Claude thinks.
 FILLERS = {"pt": ["Hmm.", "Uhum.", "Hum, tá."], "en": ["Hmm.", "Mm-hmm.", "Okay."]}
 
 # Exit codes the CLI passes through.
@@ -191,6 +193,10 @@ class Daemon:
         self.server: asyncio.base_events.Server | None = None
         self.stopping = asyncio.Event()
         self._ready_once = False
+        self._ready_lock = asyncio.Lock()
+        self._hold_cutoff = False  # the DM hasn't been read back yet: a restart must still start from last_seen
+        self._claim_ids: set[int] = set()  # messages an `ask --to` is about to return itself
+        self._background: set[asyncio.Task] = set()  # asyncio only holds tasks weakly
         self._last_synthetic_id = 0
         self._state = self._load_state()
         self._delivered: set[int] = set(self._state.get("delivered") or [])
@@ -208,33 +214,54 @@ class Daemon:
     def _load_state(self) -> dict:
         try:
             return json.loads(STATE_FILE.read_text())
+        except FileNotFoundError:
+            return {}
         except Exception:
+            log.exception("unreadable state file; kept as %s.bad, starting without it", STATE_FILE.name)
+            try:
+                os.replace(STATE_FILE, STATE_FILE.with_name(STATE_FILE.name + ".bad"))
+            except OSError:
+                pass
             return {}
 
     def _save_state(self) -> None:
-        STATE_FILE.write_text(json.dumps(self._state))
+        tmp = STATE_FILE.with_name(STATE_FILE.name + ".tmp")
+        tmp.write_text(json.dumps(self._state))
+        os.replace(tmp, STATE_FILE)  # never leaves half a file behind
 
     # -- discord events ------------------------------------------------------------------------
 
     async def on_ready(self):
+        async with self._ready_lock:
+            try:
+                await self._on_ready()
+            except Exception:
+                if self._ready_once:
+                    raise
+                # discord.py only logs what an event handler raises. Without this the daemon would
+                # stay up with no socket, holding the lock, until someone killed it.
+                log.exception("startup failed; stopping so the next command starts a fresh daemon")
+                self.stopping.set()
+
+    async def _on_ready(self):
         if self._ready_once:
             # A new gateway session: after a long disconnect (the Mac asleep, the network down) the
             # old session can't be resumed, and Discord doesn't replay what was sent meanwhile. Read
             # it back the way startup does, or those DMs and friend requests are never seen.
             log.warning("gateway session restarted; catching up on what came in while disconnected")
-            await self._catch_up()
+            await self._catch_up_dm()
             await self._catch_up_groups()
             await self._catch_up_friend_requests()
             return
-        self._ready_once = True
         self.user = self.client.get_user(self.uid) or await self.client.fetch_user(self.uid)
         self.dm = self.user.dm_channel or await self.user.create_dm()
-        await self._catch_up()
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        await self._catch_up_dm()
         if SOCK.exists():
             SOCK.unlink()
-        self.server = await asyncio.start_unix_server(self._handle, path=str(SOCK))
+        # `limit`: a request is one line of JSON, and long texts pass asyncio's default of 64 KiB.
+        self.server = await asyncio.start_unix_server(self._handle, path=str(SOCK), limit=2**22)
         os.chmod(SOCK, 0o600)
+        self._ready_once = True
         asyncio.create_task(self._ticker())
         await self._catch_up_groups()
         await self._catch_up_friend_requests()
@@ -248,6 +275,31 @@ class Daemon:
             if rel.type in (discord.RelationshipType.incoming_request, discord.RelationshipType.outgoing_request):
                 await self.on_relationship_add(rel)
 
+    def _spawn(self, coro) -> None:
+        task = asyncio.create_task(coro)
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+
+    async def _catch_up_dm(self) -> None:
+        """Read the user's DM back; if Discord fails, keep trying without holding up the daemon."""
+        self._hold_cutoff = True
+        try:
+            await self._catch_up()
+            self._hold_cutoff = False
+        except Exception:
+            log.warning("couldn't read back the user's DM; trying again", exc_info=True)
+            self._spawn(self._retry_catch_up())
+
+    async def _retry_catch_up(self) -> None:
+        for delay in CATCH_UP_RETRY:
+            await asyncio.sleep(delay)
+            try:
+                await self._catch_up()
+                self._hold_cutoff = False
+                return
+            except Exception:
+                log.warning("couldn't read back the user's DM", exc_info=True)
+
     async def _catch_up(self):
         """Pick up DMs the user sent while the daemon wasn't running."""
         import discord
@@ -257,7 +309,7 @@ class Daemon:
             self._state["last_seen"] = self.dm.last_message_id or discord.utils.time_snowflake(dt.datetime.now(dt.timezone.utc))
             self._save_state()
             return
-        async for msg in self.dm.history(limit=50, after=discord.Object(id=last_seen), oldest_first=True):
+        async for msg in self.dm.history(limit=CATCH_UP_MAX, after=discord.Object(id=last_seen), oldest_first=True):
             if msg.author.id == self.uid:
                 await self._ingest(msg)
 
@@ -270,7 +322,7 @@ class Daemon:
             if channel is None:
                 continue  # the alt left the group, or was removed
             try:
-                async for msg in channel.history(limit=50, after=discord.Object(id=last_seen), oldest_first=True):
+                async for msg in channel.history(limit=CATCH_UP_MAX, after=discord.Object(id=last_seen), oldest_first=True):
                     await self.on_message(msg)
             except Exception:
                 log.warning("couldn't catch up on group %s", gid, exc_info=True)
@@ -752,6 +804,8 @@ class Daemon:
                 entry["reaction"] = reaction
             if group:
                 entry["group"] = group
+            if msg_id in self._claim_ids:
+                entry["claimed"] = time.monotonic()
             self.inbox.append(entry)
             self.inbox.sort(key=lambda m: m["id"])
             if who == "USER":
@@ -817,22 +871,16 @@ class Daemon:
         kw = {k: round(v, 3) if isinstance(v, float) else v for k, v in kw.items()}
         try:
             with open(TIMINGS, "a") as f:
-                f.write(json.dumps({"at": _hhmm(), **kw}) + "\n")
+                f.write(json.dumps({"day": dt.date.today().isoformat(), "at": _hhmm(), **kw}) + "\n")
         except Exception:
             pass
 
-    async def _stt(self, pcm16: bytes) -> tuple[str, str | None, float]:
+    async def _stt(self, pcm16: bytes, lang: str | None = None) -> tuple[str, str | None, float]:
+        """Transcribe; `lang` forces the language (Whisper only) and is returned as the detected one."""
         self.stt_inflight += 1
         try:
-            return await self.stt.pcm16(pcm16)
-        finally:
-            self.stt_inflight -= 1
-
-    async def _stt_forced(self, pcm16: bytes, lang: str) -> tuple[str, str | None, float]:
-        self.stt_inflight += 1
-        try:
-            text, _, score = await self.stt.pcm16(pcm16, lang)
-            return text, lang, score
+            text, detected, score = await self.stt.pcm16(pcm16, lang)
+            return text, lang or detected, score
         finally:
             self.stt_inflight -= 1
 
@@ -874,7 +922,7 @@ class Daemon:
                 # Whisper sometimes labels short Portuguese as Galician/Spanish: retry in the
                 # call's language and keep it only if confident.
                 try:
-                    text, lang, conf = await self._stt_forced(utt.pcm16, self.lang or "pt")
+                    text, lang, conf = await self._stt(utt.pcm16, self.lang or "pt")
                 except Exception:
                     text, conf = "", 0.0
             else:
@@ -1046,7 +1094,8 @@ class Daemon:
         pending = [m["id"] for m in self.inbox if m["who"] == "USER"] + list(self._ingesting)
         if pending:
             cutoff = min(cutoff, min(pending) - 1)
-        self._state["last_seen"] = max(self._state.get("last_seen") or 0, cutoff)
+        if not self._hold_cutoff:
+            self._state["last_seen"] = max(self._state.get("last_seen") or 0, cutoff)
         self._state["delivered"] = sorted(self._delivered)
         self._save_state()
 
@@ -1100,7 +1149,11 @@ class Daemon:
         """
 
         def ready() -> list[dict]:
-            return [m for m in self.inbox if self.msg_waiters == 0 or m["who"] != "USER"]
+            now = time.monotonic()
+            return [
+                m for m in self.inbox
+                if (self.msg_waiters == 0 or m["who"] != "USER") and now - m.get("claimed", -ASK_CLAIM) >= ASK_CLAIM
+            ]
 
         async def send_handoffs() -> None:
             claimed = self._claim_handoffs()
@@ -1267,19 +1320,19 @@ class Daemon:
         if not got:
             return f"SENT to {user.name}\nNO_REPLY (waited {timeout:.0f}s)", SILENCE, None
         # Queue the reply too, and mark it read only once the CLI has it, like ask/wait: if the CLI
-        # is gone by then, the reply stays for inbox/events instead of being lost.
-        for m in got:
-            await self._ingest_other(m)
+        # is gone by then, the reply stays for inbox/events instead of being lost. An open events
+        # stream leaves them alone for ASK_CLAIM seconds, or it would deliver them too.
         ids = {m.id for m in got}
+        self._claim_ids |= ids
+        try:
+            for m in got:
+                await self._ingest_other(m)  # an image in one may take a while to download
+        finally:
+            self._claim_ids -= ids
         entries = [e for e in self.inbox if e["id"] in ids]
-        lines = []
-        for m in got:
-            body = " ".join([" ⏎ ".join((m.content or "").splitlines())] + self._extras(m)).strip()
-            atts = self._attachments(m)
-            if atts:
-                body = (body + " " if body else "") + f"[{len(atts)} attachment(s)]"
-            lines.append(f"CALLEE {user.name} ({_hhmm(m.created_at)}) #{str(m.id)[-4:]}: {body}")
-        return f"SENT to {user.name}\n" + "\n".join(lines), OK, self._commit_msgs(entries)
+        for e in entries:
+            e["claimed"] = time.monotonic()
+        return "\n".join(filter(None, [f"SENT to {user.name}", self._format_msgs(entries)])), OK, self._commit_msgs(entries)
 
     def _ask_reply(self, msg) -> bool:
         """A DM (not a call notice) in someone's own DM channel: what `ask --to` returns as their reply."""
@@ -1299,10 +1352,12 @@ class Daemon:
             return f"ERROR: {e}", ERROR, None
         self.fillers = {}  # re-synthesized in the new voice on the next call
         if save:
-            from .common import save_config
+            from .common import load_config, save_config
 
-            self.cfg.setdefault("reverb_voices", {})[lang[:2]] = name
-            save_config(self.cfg)
+            cfg = load_config()  # not self.cfg: the file may have been edited since the daemon started
+            for c in (cfg, self.cfg):
+                c.setdefault("reverb_voices", {})[lang[:2]] = name
+            save_config(cfg)
         return f"VOICE {lang[:2]} = {name}" + (" (saved)" if save else ""), OK, None
 
     async def cmd_avatar(self, path: str):
@@ -1565,7 +1620,7 @@ class Daemon:
         return lang or self.lang or "en"
 
     async def _ensure_models(self) -> None:
-        """Load Smart Turn, Reverb, Whisper and the filler clips (first call only takes a few seconds)."""
+        """Load Smart Turn, Reverb, the speech recognizer and the filler clips (first call only takes a few seconds)."""
         if not self._turn_loaded:
             self._turn_loaded = True
             try:
@@ -1878,7 +1933,19 @@ class Daemon:
 
     async def _prepare_opening(self, text: str, lang: str | None) -> bytes:
         await self._ensure_models()
-        return await self._render(text, lang)
+        pcm = await self._render(text, lang)
+        self._spawn(self._wake_stt())  # after the opening line, so it doesn't delay it
+        return pcm
+
+    async def _wake_stt(self) -> None:
+        """Run the recognizer once before the first reply. Between calls macOS seems to page its
+        weights out: the first transcription of a later call took 4.6 s (median), others 0.2 s."""
+        begun = time.monotonic()
+        try:
+            await self.stt.wake()
+        except Exception:
+            log.exception("waking the recognizer")
+        self._timing(kind="stt_wake", seconds=time.monotonic() - begun)
 
     async def cmd_say(self, text: str, wait: float = 60, listen: bool = True, lang: str | None = None):
         async with self.call_lock:
@@ -2062,7 +2129,7 @@ class Daemon:
         async def listen(since: float):
             quiet = max(wait, TALK_WORK_WAIT) if call.open else wait
             async with self.call_lock:
-                left = max(5.0, deadline - time.monotonic())
+                left = max(TALK_MIN, deadline - time.monotonic())
                 return await self._collect_reply(call, since, min(quiet, left), wake=lambda: bool(self.tells))
 
         while True:

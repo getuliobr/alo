@@ -1,4 +1,4 @@
-"""One shared worker thread for everything that runs on MLX (Whisper, Reverb).
+"""One shared worker thread for everything that runs on MLX (Parakeet or Whisper, Reverb).
 
 MLX work from several threads at once is not safe, so speech-to-text and text-to-speech share
 this single-thread executor.

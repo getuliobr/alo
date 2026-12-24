@@ -110,7 +110,6 @@ def run(user: str | None, debug: bool) -> None:
         raise SystemExit("Run `alo setup --user <username or id>` to pick your main account.")
 
     cfg["user_id"] = chosen[0]
-    cfg["user_name"] = chosen[1]
     save_config(cfg)
     print(f"Claude will call and message: {chosen[1]} ({chosen[0]})")
     print(f"Config: {CONFIG_FILE} (mode 600)")

@@ -43,6 +43,9 @@ DEFAULT_VOICES = {"en": "Samantha", "pt": "Luciana"}
 
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{18,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{20,}$")
 
+SOCK = STATE_DIR / "daemon.sock"  # here, not in daemon.py: the CLI needs them without loading Discord
+LOG = STATE_DIR / "daemon.log"
+
 
 def load_config() -> dict:
     if not CONFIG_FILE.exists():

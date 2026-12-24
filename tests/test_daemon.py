@@ -56,6 +56,9 @@ class FakeTranscriber:
         self.result = ("", None)
         self.release = None  # an asyncio.Event to hold file() until set
 
+    async def wake(self):
+        pass
+
     async def file(self, path, lang=None):
         if self.release is not None:
             await self.release.wait()

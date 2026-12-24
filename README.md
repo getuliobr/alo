@@ -24,7 +24,7 @@ Everything is local:
   [Smart Turn v3](https://github.com/pipecat-ai/smart-turn) decides at each 0.2 s pause whether
   you finished. Both are small ONNX models. When Smart Turn isn't sure, a 1.2 s silence ends the
   turn.
-- **Filler:** a short "hmm" plays the moment your turn ends, while Claude thinks.
+- **Filler:** a short "hmm" plays if Claude hasn't started answering 1 s after your turn ends.
 
 ## Setup
 
