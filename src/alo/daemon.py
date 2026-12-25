@@ -1268,7 +1268,9 @@ class Daemon:
             return f"ERROR: {emoji!r} isn't a unicode emoji: give the emoji itself, e.g. 👍 (custom emoji aren't supported)", ERROR, None
         try:
             dm = self._find_group(group) if group else (await self._target(to))[1]
-            msg = dm.get_partial_message(await self._resolve_reply(dm, message, "react"))
+            mid = await self._resolve_reply(dm, message, "react")
+            # a GroupChannel has no get_partial_message of its own
+            msg = (self.client.get_partial_messageable(dm.id) if group else dm).get_partial_message(mid)
         except LookupError as e:
             return f"ERROR: {e}", ERROR, None
         try:

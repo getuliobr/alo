@@ -108,6 +108,15 @@ class GroupTest(T.DaemonTest):
         self.d.dm.send.assert_not_awaited()
         self.assertEqual((await self.d.cmd_send("x", group="500", to="zed"))[1], D.ERROR)
 
+    async def test_react_in_a_group(self):
+        await self.follow()
+        partial = SimpleNamespace(add_reaction=mock.AsyncMock())
+        self.d.client.get_partial_messageable.return_value.get_partial_message.return_value = partial
+        out, code, _ = await self.d.cmd_react("123456789012345678", "👍", group="500")
+        self.assertEqual(code, D.OK, out)
+        self.d.client.get_partial_messageable.assert_called_once_with(500)
+        partial.add_reaction.assert_awaited_once_with("👍")
+
     async def test_unfollow_drops_unread(self):
         await self.follow()
         await self.d.on_message(self.msg(1001, self.zed, "x"))
