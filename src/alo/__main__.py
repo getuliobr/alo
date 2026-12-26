@@ -136,6 +136,10 @@ def main(argv: list[str] | None = None) -> int:
     wh = sub.add_parser("who", help="who is in a voice call right now")
     wh.add_argument("--group", help="only this followed group (name or id)")
     sub.add_parser("servers", help="the servers the alt is in, and how many of its own messages each has (read-only)")
+    er = sub.add_parser("erase-mine", help="slowly delete the alt's own messages in one server (only when the user asked)")
+    er.add_argument("server", help="the server's id, from `servers`")
+    er.add_argument("--expect", type=int, default=0, help="how many messages the user approved; anything else is refused")
+    er.add_argument("--stop", action="store_true", help="stop a deletion in progress")
     fe = sub.add_parser("fetch", help="download the files of one message (only when the user asked for that file)")
     fe.add_argument("message", help="the digits after '#' in an events/inbox/history line, or a full message id")
     fe.add_argument("--group", help="a message of a followed group chat")
@@ -181,6 +185,8 @@ def main(argv: list[str] | None = None) -> int:
         return client.request({"cmd": "who", "group": args.group}, 30)
     if cmd == "servers":
         return client.request({"cmd": "servers"}, 300)
+    if cmd == "erase-mine":
+        return client.request({"cmd": "erase_mine", "server": args.server, "expect": args.expect, "stop": args.stop}, 300)
     if cmd == "fetch":
         return client.request({"cmd": "fetch", "message": args.message, "group": args.group, "out": os.path.abspath(os.path.expanduser(args.out))}, 180)
     if cmd == "groups":

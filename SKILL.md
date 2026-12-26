@@ -51,6 +51,7 @@ The old `~/.config/call-me` and `~/.cache/call-me` folders still work: they're u
 | `alo avatar PATH` | Sets the alt's profile picture. Only when the user asks. | `AVATAR_SET` |
 | `alo who [--group NAME]` | Who is in a voice call right now, in the followed groups and in the DM with the user, and who is muted, deafened or sharing the screen. Works without being in the call. | `IN_CALL group "<name>": USER <name>, <name> (muted), …` or `NO_CALL` |
 | `alo servers` | Read-only. The servers the alt is in, and how many of its own messages each channel holds; none of their text. | `<server> [id]: N message(s) of yours…` per server, or `NO_SERVERS` |
+| `alo erase-mine SERVER_ID --expect N` | **Permanent.** Slowly deletes the alt's own messages in one server, in the background, after saving a private copy of their text. Only when the user approved exactly that server and count in the terminal; a different count is refused. Run it again for progress or to resume; `--stop` stops it. | `ERASING …`, `DONE …`, or `STOPPED` |
 | `alo status` / `alo stop` | Daemon and call state / stop the daemon. | |
 
 Exit codes:

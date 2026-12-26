@@ -483,6 +483,76 @@ class Daemon:
             lines.append(text)
         return "\n".join(lines) or "NO_SERVERS", OK, None
 
+    async def cmd_erase_mine(self, server: str, expect: int = 0, stop: bool = False):
+        """Permanently delete the alt's OWN messages in one server, slowly, in the background; only
+        when the user asked for exactly that. The list is fixed and copied to a private file before
+        the first deletion; running it again resumes that list or reports progress."""
+        import discord
+
+        task = getattr(self, "_eraser", None)
+        running = task is not None and not task.done()
+        path = STATE_DIR / f"erase-{int(server)}.json"
+        if stop:
+            if running:
+                task.cancel()
+            return ("STOPPED" if running else "NOT_RUNNING"), OK, None
+        saved = json.loads(path.read_text()) if path.exists() else None
+        if running or (saved and not saved["left"]):
+            left = len(saved["left"]) if saved else "?"
+            return f"{'ERASING' if running else 'DONE'}: {left} left, {len(saved['failed']) if saved else 0} failed", OK, None
+        guild = next((g for g in self.client.guilds if g.id == int(server)), None)
+        if guild is None:
+            return "ERROR: the alt isn't in that server", ERROR, None
+        me = self.client.user.id
+        if saved is None:
+            try:
+                found = [m async for m in guild.search(authors=[self.client.user], limit=2000)]
+            except (discord.HTTPException, discord.ClientException) as e:
+                return f"ERROR: couldn't search the server: {e}", ERROR, None
+            mine = {m.id: m for m in found if m.author.id == me and m.guild is not None and m.guild.id == guild.id}
+            if len(mine) != expect:
+                return f"ERROR: found {len(mine)} messages, not the {expect} that were approved; nothing was deleted", ERROR, None
+            saved = {
+                "left": [[m.channel.id, m.id] for m in sorted(mine.values(), key=lambda m: m.id)], "failed": [],
+                "copy": [{"id": m.id, "channel": str(m.channel), "at": m.created_at.isoformat(), "text": m.content,
+                          "files": [x.filename for x in m.attachments]} for m in mine.values()],
+            }
+            self._save_erase(path, saved)
+        self._eraser = asyncio.create_task(self._erase(path, saved))
+        return f"ERASING {len(saved['left'])} message(s) in {guild.name}", OK, None
+
+    @staticmethod
+    def _save_erase(path, saved):
+        tmp = path.with_suffix(".tmp")
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            json.dump(saved, f, ensure_ascii=False)
+        os.replace(tmp, path)
+
+    async def _erase(self, path, saved, pause=(25, 40)):
+        import discord
+
+        me, errors = self.client.user.id, 0
+        while saved["left"]:
+            cid, mid = saved["left"][0]
+            try:
+                channel = self.client.get_channel(cid) or await self.client.fetch_channel(cid)
+                msg = await channel.fetch_message(mid)
+                if msg.author.id == me:
+                    await msg.delete()
+                errors = 0
+            except discord.NotFound:
+                pass  # already gone
+            except Exception as e:
+                errors += 1
+                log.warning("erase: message %s: %s", mid, e)
+                saved["failed"].append([cid, mid])
+            saved["left"].pop(0)
+            self._save_erase(path, saved)
+            if errors >= 3:
+                log.warning("erase: stopped after 3 errors in a row")
+                return
+            await asyncio.sleep(random.uniform(*pause))
+
     async def cmd_who(self, group: str | None = None):
         """Who is in a voice call right now: the followed groups' calls and the user's DM call."""
         try:

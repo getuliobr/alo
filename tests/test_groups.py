@@ -1,5 +1,7 @@
 """Group chats: only followed ones the user is in are read, and nothing said there passes for a DM."""
 import datetime as dt
+import tempfile
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -163,6 +165,35 @@ class GroupTest(T.DaemonTest):
         self.assertEqual((code, asked), (D.OK, [[self.alt]]))
         self.assertIn("Casa [9]: 2 message(s) of yours, 01/12/2026 to 01/12/2026 (#geral 2)", out)
         self.assertNotIn("secret", out)
+
+    async def test_erase_mine_only_touches_the_approved_messages(self):
+        when = dt.datetime(2026, 12, 1, tzinfo=dt.timezone.utc)
+        guild, other = SimpleNamespace(id=9, name="Casa"), SimpleNamespace(id=8, name="Outra")
+
+        def m(mid, author, g=guild):
+            return SimpleNamespace(id=mid, author=author, guild=g, channel=SimpleNamespace(id=1), created_at=when,
+                                   content="oi", attachments=[], delete=mock.AsyncMock())
+
+        msgs = [m(1, self.alt), m(2, self.zed), m(3, self.alt, other), m(4, self.alt)]
+
+        async def search(authors, limit):
+            for x in msgs:
+                yield x
+
+        guild.search = search
+        self.d.client.guilds = [guild]
+        channel = SimpleNamespace(fetch_message=mock.AsyncMock(side_effect=lambda mid: msgs[mid - 1]))
+        self.d.client.get_channel = lambda cid: channel
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(D, "STATE_DIR", Path(tmp)), mock.patch.object(D.asyncio, "sleep", mock.AsyncMock()):
+            self.assertEqual((await self.d.cmd_erase_mine("8", 2))[1], D.ERROR)
+            self.assertIn("nothing was deleted", (await self.d.cmd_erase_mine("9", 3))[0])
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+            out, code, _ = await self.d.cmd_erase_mine("9", 2)
+            self.assertEqual((out, code), ("ERASING 2 message(s) in Casa", D.OK))
+            await self.d._eraser
+            self.assertEqual([x.delete.await_count for x in msgs], [1, 0, 0, 1])
+            self.assertEqual((Path(tmp) / "erase-9.json").stat().st_mode & 0o777, 0o600)
+            self.assertIn("DONE: 0 left, 0 failed", (await self.d.cmd_erase_mine("9", 2))[0])
 
     async def test_react_in_a_group(self):
         await self.follow()
