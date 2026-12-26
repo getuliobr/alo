@@ -457,6 +457,32 @@ class Daemon:
         ]
         return "\n".join(lines) or "NO_GROUPS", OK, None
 
+    async def cmd_servers(self, limit: int = 1000):
+        """The servers the alt is in, and how many of its own messages each channel holds. Read-only:
+        only the alt's messages are looked up, and none of their text is shown."""
+        import discord
+
+        lines = []
+        for g in self.client.guilds:
+            counts: dict[str, int] = {}
+            first = last = None
+            try:
+                async for m in g.search(authors=[self.client.user], limit=limit):
+                    name = getattr(m.channel, "name", None) or str(m.channel.id)
+                    counts[name] = counts.get(name, 0) + 1
+                    first = min(first or m.created_at, m.created_at)
+                    last = max(last or m.created_at, m.created_at)
+            except (discord.HTTPException, discord.ClientException) as e:
+                lines.append(f"{g.name} [{g.id}]: couldn't search it: {e}")
+                continue
+            total = sum(counts.values())
+            text = f"{g.name} [{g.id}]: {total}{'+' if total >= limit else ''} message(s) of yours"
+            if total:
+                text += f", {first.astimezone():%d/%m/%Y} to {last.astimezone():%d/%m/%Y} ("
+                text += ", ".join(f"#{n} {c}" for n, c in sorted(counts.items(), key=lambda x: -x[1])) + ")"
+            lines.append(text)
+        return "\n".join(lines) or "NO_SERVERS", OK, None
+
     async def cmd_who(self, group: str | None = None):
         """Who is in a voice call right now: the followed groups' calls and the user's DM call."""
         try:
@@ -652,11 +678,13 @@ class Daemon:
 
     async def on_raw_reaction_add(self, payload):
         """The user, or a contacted friend, reacted in their DM with the alt: queue it like a message
-        (USER / CALLEE <name>), so a 👍 on a question answers an `ask`. The raw event also covers
+        (USER / CALLEE <name>), so a 👍 on a question answers an `ask`. In a followed group, only
+        reactions to the alt's own messages count, labelled GROUP. The raw event also covers
         messages that aren't cached. The alt's own reactions, removals and other channels are ignored."""
         me = self.client.user
         if payload.guild_id is not None or (me is not None and payload.user_id == me.id) or payload.user_id in self._muted():
             return
+        in_group = False
         if self.dm is not None and payload.channel_id == self.dm.id and payload.user_id == self.uid:
             channel, who = self.dm, "USER"
         elif payload.user_id in self._contacted():
@@ -665,6 +693,13 @@ class Daemon:
             if recipient is None or recipient.id != payload.user_id:
                 return
             who = f"CALLEE {recipient.name}"
+        elif str(payload.channel_id) in self._followed():
+            channel = next((c for c in self._groups() if c.id == payload.channel_id), None)
+            member = next((u for u in channel.recipients if u.id == payload.user_id), None) if channel else None
+            if member is None:
+                return
+            in_group = True
+            who = f'GROUP "{self._group_name(channel)}" ' + ("USER" if member.id == self.uid else f"MEMBER {member.name}")
         else:
             return
         entry_id, now = self._synthetic_id(), dt.datetime.now(dt.timezone.utc)  # before any await: keeps order
@@ -675,6 +710,8 @@ class Daemon:
             except Exception:
                 msg = None  # still worth reporting, just without the text
         author = msg.author.id if msg is not None else payload.message_author_id
+        if in_group and (me is None or author != me.id):
+            return  # what members react to among themselves isn't for Claude
         if me is not None and author == me.id:
             whose = "your message"
         elif author == payload.user_id:
@@ -1549,11 +1586,27 @@ class Daemon:
             f"HISTORY: last {n} message{'s' * (n != 1)} in {f'the group {self._group_name(channel)}' if group else f'the DM with {self.user.name}'}, oldest first. "
             "Past messages, not new requests."
         ]
-        for m in shown:
+        reactions = await asyncio.gather(*(self._who_reacted(m, labels) for m in shown))
+        for m, reacted in zip(shown, reactions):
             who = labels.get(m.author.id) or f"{'MEMBER' if group else 'OTHER'} {m.author.name}"
             when = m.created_at.astimezone().strftime(fmt)
-            lines.append(f"{who} ({when}) #{short[m.id]}: {self._history_body(m, known, labels)}")
+            lines.append(f"{who} ({when}) #{short[m.id]}: {self._history_body(m, known, labels)}{reacted}")
         return "\n".join(lines), OK, None
+
+    @staticmethod
+    async def _who_reacted(msg, labels: dict[int, str]) -> str:
+        """The message's reactions as ` [reactions: ✅ USER, zed; 👍 CLAUDE]`, or "" with none."""
+        import discord
+
+        parts = []
+        for r in getattr(msg, "reactions", None) or []:
+            emoji = r.emoji if isinstance(r.emoji, str) else f":{r.emoji.name}:"
+            try:
+                names = [labels.get(u.id) or u.name async for u in r.users(limit=20)]
+            except discord.HTTPException:
+                names = [str(r.count)]
+            parts.append(f"{emoji} {', '.join(names)}")
+        return f" [reactions: {'; '.join(parts)}]" if parts else ""
 
     def _history_body(self, msg, known: dict, labels: dict[int, str]) -> str:
         """One message as text for `history`, from what Discord already sent: no fetches, no downloads."""

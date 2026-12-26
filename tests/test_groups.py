@@ -1,4 +1,5 @@
 """Group chats: only followed ones the user is in are read, and nothing said there passes for a DM."""
+import datetime as dt
 from types import SimpleNamespace
 from unittest import mock
 
@@ -125,6 +126,43 @@ class GroupTest(T.DaemonTest):
         self.group.send.assert_awaited_once()
         self.d.dm.send.assert_not_awaited()
         self.assertEqual((await self.d.cmd_send("x", group="500", to="zed"))[1], D.ERROR)
+
+    async def test_only_reactions_to_our_own_group_messages_arrive(self):
+        ours, theirs = self.msg(2001, self.alt, "sobe?"), self.msg(2002, self.zed, "oi")
+        self.d.client._connection._get_message = lambda mid: {2001: ours, 2002: theirs}.get(mid)
+        await self.d.on_raw_reaction_add(T.reaction(5, 500, 2001, "✅", author=ALT))
+        self.assertEqual(self.d.inbox, [])  # not followed yet
+        await self.follow()
+        await self.d.on_raw_reaction_add(T.reaction(5, 500, 2002, "✅", author=5))
+        await self.d.on_raw_reaction_add(T.reaction(5, 600, 2001, "✅", author=ALT))
+        await self.d.on_raw_reaction_add(T.reaction(5, 500, 2001, "✅", author=ALT))
+        await self.d.on_raw_reaction_add(T.reaction(ME, 500, 2001, "❌", author=ALT))
+        self.assertEqual([m["who"].rsplit('" ', 1)[1] for m in self.d.inbox], ["MEMBER zed", "USER"])
+        self.assertIn('reacted ✅ to your message #2001: "sobe?"', self.d.inbox[0]["text"])
+        self.assertEqual(await self.d._wait_msgs(0.05), [])  # never ends an ask/wait
+
+    async def test_history_says_who_reacted(self):
+        async def users(limit):
+            for u in (self.me, self.zed):
+                yield u
+
+        msg = SimpleNamespace(reactions=[SimpleNamespace(emoji="✅", count=2, users=users)])
+        self.assertEqual(await self.d._who_reacted(msg, {ME: "USER"}), " [reactions: ✅ USER, zed]")
+        self.assertEqual(await self.d._who_reacted(SimpleNamespace(), {}), "")
+
+    async def test_servers_counts_only_our_messages_and_shows_no_text(self):
+        asked, when = [], dt.datetime(2026, 12, 1, 15, tzinfo=dt.timezone.utc)
+
+        async def search(authors, limit):
+            asked.append(authors)
+            for _ in range(2):
+                yield SimpleNamespace(channel=SimpleNamespace(id=1, name="geral"), created_at=when, content="secret")
+
+        self.d.client.guilds = [SimpleNamespace(id=9, name="Casa", search=search)]
+        out, code, _ = await self.d.cmd_servers()
+        self.assertEqual((code, asked), (D.OK, [[self.alt]]))
+        self.assertIn("Casa [9]: 2 message(s) of yours, 01/12/2026 to 01/12/2026 (#geral 2)", out)
+        self.assertNotIn("secret", out)
 
     async def test_react_in_a_group(self):
         await self.follow()

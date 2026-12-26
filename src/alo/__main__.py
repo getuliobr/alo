@@ -135,6 +135,7 @@ def main(argv: list[str] | None = None) -> int:
     rc.add_argument("--remove", action="store_true", help="take the alt's reaction off instead")
     wh = sub.add_parser("who", help="who is in a voice call right now")
     wh.add_argument("--group", help="only this followed group (name or id)")
+    sub.add_parser("servers", help="the servers the alt is in, and how many of its own messages each has (read-only)")
     fe = sub.add_parser("fetch", help="download the files of one message (only when the user asked for that file)")
     fe.add_argument("message", help="the digits after '#' in an events/inbox/history line, or a full message id")
     fe.add_argument("--group", help="a message of a followed group chat")
@@ -178,6 +179,8 @@ def main(argv: list[str] | None = None) -> int:
         return client.request(req, 60)
     if cmd == "who":
         return client.request({"cmd": "who", "group": args.group}, 30)
+    if cmd == "servers":
+        return client.request({"cmd": "servers"}, 300)
     if cmd == "fetch":
         return client.request({"cmd": "fetch", "message": args.message, "group": args.group, "out": os.path.abspath(os.path.expanduser(args.out))}, 180)
     if cmd == "groups":
