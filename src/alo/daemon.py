@@ -483,6 +483,27 @@ class Daemon:
             lines.append(text)
         return "\n".join(lines) or "NO_SERVERS", OK, None
 
+    async def cmd_leave_server(self, server: str, name: str):
+        """Leave one server; only when the user asked for exactly that one. Its name has to match too,
+        so a wrong id leaves nothing."""
+        import discord
+
+        guild = next((g for g in self.client.guilds if g.id == int(server)), None)
+        if guild is None:
+            return "ERROR: the alt isn't in that server", ERROR, None
+        if guild.name != name:
+            return f"ERROR: that server is called {guild.name!r}; the alt stayed in it", ERROR, None
+        if guild.owner_id == self.client.user.id:
+            return "ERROR: the alt owns that server", ERROR, None
+        task = getattr(self, "_eraser", None)
+        if task is not None and not task.done():
+            return "ERROR: messages are still being erased; wait or stop that first", ERROR, None
+        try:
+            await guild.leave()
+        except (discord.HTTPException, discord.ClientException) as e:
+            return f"ERROR: couldn't leave: {e}", ERROR, None
+        return f"LEFT {guild.name}", OK, None
+
     async def cmd_erase_mine(self, server: str, expect: int = 0, stop: bool = False):
         """Permanently delete the alt's OWN messages in one server, slowly, in the background; only
         when the user asked for exactly that. The list is fixed and copied to a private file before

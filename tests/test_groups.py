@@ -195,6 +195,15 @@ class GroupTest(T.DaemonTest):
             self.assertEqual((Path(tmp) / "erase-9.json").stat().st_mode & 0o777, 0o600)
             self.assertIn("DONE: 0 left, 0 failed", (await self.d.cmd_erase_mine("9", 2))[0])
 
+    async def test_leave_server_needs_the_right_id_and_name(self):
+        guild = SimpleNamespace(id=9, name="Casa", owner_id=5, leave=mock.AsyncMock())
+        self.d.client.guilds = [guild]
+        for server, name in (("8", "Casa"), ("9", "casa")):
+            self.assertEqual((await self.d.cmd_leave_server(server, name))[1], D.ERROR)
+        guild.leave.assert_not_awaited()
+        self.assertEqual((await self.d.cmd_leave_server("9", "Casa"))[:2], ("LEFT Casa", D.OK))
+        guild.leave.assert_awaited_once()
+
     async def test_react_in_a_group(self):
         await self.follow()
         partial = SimpleNamespace(add_reaction=mock.AsyncMock())

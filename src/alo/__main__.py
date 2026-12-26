@@ -136,6 +136,9 @@ def main(argv: list[str] | None = None) -> int:
     wh = sub.add_parser("who", help="who is in a voice call right now")
     wh.add_argument("--group", help="only this followed group (name or id)")
     sub.add_parser("servers", help="the servers the alt is in, and how many of its own messages each has (read-only)")
+    ls = sub.add_parser("leave-server", help="leave one server (only when the user asked)")
+    ls.add_argument("server", help="the server's id, from `alo servers`")
+    ls.add_argument("--name", required=True, help="its exact name, as a check")
     er = sub.add_parser("erase-mine", help="slowly delete the alt's own messages in one server (only when the user asked)")
     er.add_argument("server", help="the server's id, from `servers`")
     er.add_argument("--expect", type=int, default=0, help="how many messages the user approved; anything else is refused")
@@ -185,6 +188,8 @@ def main(argv: list[str] | None = None) -> int:
         return client.request({"cmd": "who", "group": args.group}, 30)
     if cmd == "servers":
         return client.request({"cmd": "servers"}, 300)
+    if cmd == "leave-server":
+        return client.request({"cmd": "leave_server", "server": args.server, "name": args.name}, 60)
     if cmd == "erase-mine":
         return client.request({"cmd": "erase_mine", "server": args.server, "expect": args.expect, "stop": args.stop}, 300)
     if cmd == "fetch":
