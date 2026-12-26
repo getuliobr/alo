@@ -50,6 +50,7 @@ def main(argv: list[str] | None = None) -> int:
     sy.add_argument("text", help="what to say ('-' reads stdin)")
     sy.add_argument("--wait", type=float, default=60, help="seconds to wait for a reply (default 60)")
     sy.add_argument("--no-listen", action="store_true", help="return as soon as it's said (e.g. 'one moment, checking')")
+    sy.add_argument("--yield", dest="yields", action="store_true", help="group call: stop if someone talks over it (one-to-one calls always do)")
     sy.add_argument("--lang")
 
     tk = sub.add_parser("talk", help="let a fast Claude hold the call with the user (rings them if needed); requests come through `alo events`")
@@ -132,6 +133,12 @@ def main(argv: list[str] | None = None) -> int:
     rc.add_argument("--to", help="react in a friend's DM instead of the user's")
     rc.add_argument("--group", help="react in a followed group chat")
     rc.add_argument("--remove", action="store_true", help="take the alt's reaction off instead")
+    wh = sub.add_parser("who", help="who is in a voice call right now")
+    wh.add_argument("--group", help="only this followed group (name or id)")
+    fe = sub.add_parser("fetch", help="download the files of one message (only when the user asked for that file)")
+    fe.add_argument("message", help="the digits after '#' in an events/inbox/history line, or a full message id")
+    fe.add_argument("--group", help="a message of a followed group chat")
+    fe.add_argument("--out", required=True, help="folder to save into (made if missing)")
     rp = sub.add_parser("replies", help="a friend's messages sent after the alt's last message to them")
     rp.add_argument("--to", required=True, help="friend username, display name or id")
     sub.add_parser("events", help="stream the user's DMs and incoming calls, one line each (for Claude Code's Monitor)")
@@ -169,6 +176,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.group:
             req["group"] = args.group
         return client.request(req, 60)
+    if cmd == "who":
+        return client.request({"cmd": "who", "group": args.group}, 30)
+    if cmd == "fetch":
+        return client.request({"cmd": "fetch", "message": args.message, "group": args.group, "out": os.path.abspath(os.path.expanduser(args.out))}, 180)
     if cmd == "groups":
         return client.request({"cmd": "groups", "follow": args.follow, "unfollow": args.unfollow}, 30)
     if cmd == "events":
@@ -238,7 +249,7 @@ def main(argv: list[str] | None = None) -> int:
         return client.request(req, args.ring + wait + 120)
     if cmd == "say":
         wait = min(args.wait, MAX_WAIT)
-        req = {"cmd": "say", "text": _text(args.text), "wait": wait, "listen": not args.no_listen, "lang": args.lang}
+        req = {"cmd": "say", "text": _text(args.text), "wait": wait, "listen": not args.no_listen, "lang": args.lang, "yields": args.yields}
         return client.request(req, wait + 120)
     if cmd == "talk":
         limit = min(args.limit, 3600)

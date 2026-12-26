@@ -826,6 +826,25 @@ class HistoryTest(unittest.IsolatedAsyncioTestCase):
         ])
         self.assertEqual(self.limits, [D.HISTORY_MAX])  # the whole window --reply/react search
 
+    async def test_fetch_saves_only_that_message_under_a_plain_name(self):
+        import tempfile
+
+        async def save(path):
+            Path(path).write_bytes(b"glTF")
+
+        att = SimpleNamespace(id=7, filename="../../a b.glb", size=4, content_type="model/gltf-binary", save=save)
+        m = self.msg(self.A, self.me, "toma")
+        m.attachments = [att]
+        self.set_history(self.msg(self.B, self.me, "oi"), m)
+        with tempfile.TemporaryDirectory() as d:
+            out, code, _ = await self.d.cmd_fetch(str(self.A), d)
+            self.assertEqual((code, [p.name for p in Path(d).iterdir()]), (D.OK, ["a_b.glb"]), out)
+            await self.d.cmd_fetch(str(self.A), d)  # a second time: never overwrites
+            self.assertEqual(sorted(p.name for p in Path(d).iterdir()), ["7_a_b.glb", "a_b.glb"])
+            att.size = D.FETCH_MAX_BYTES + 1
+            self.assertEqual((await self.d.cmd_fetch(str(self.A), d))[1], D.ERROR)
+            self.assertEqual((await self.d.cmd_fetch(str(self.B), d))[1], D.ERROR)  # no attachment
+
     async def test_forward_is_shown_with_its_content_not_as_a_reply(self):
         fwd = self.msg(self.A, self.me, reference=SimpleNamespace(
             message_id=999, resolved=None, type=discord.MessageReferenceType.forward))
@@ -1577,6 +1596,20 @@ class PlayTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((out, code), ("SAID", D.OK))
         self.assertEqual(player.events, ["music stopped", "voice played"])
         self.assertIsNone(self.call.music)
+
+    async def test_a_group_line_plays_to_the_end_unless_told_to_yield(self):
+        given = []
+
+        async def speak(vc, first, rest, interrupted=None):
+            given.append(interrupted)
+            return False
+
+        with mock.patch.object(D, "play_stream", speak):
+            for group, yields in [(None, False), ("Amigos", False), ("Amigos", True)]:
+                self.call.group = group
+                await self.d.cmd_say("Oi.", listen=False, yields=yields)
+        stop = self.call.listener.barging_in
+        self.assertEqual(given, [stop, None, stop])
 
     async def test_hangup_and_the_call_ending_stop_the_music(self):
         await self.d.cmd_play("x")

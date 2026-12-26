@@ -37,6 +37,7 @@ ATTACH_DIR = STATE_DIR / "attachments"
 IMAGE_DIR = ATTACH_DIR / "images"  # friends' images and GIF previews: saved only to be looked at
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 IMAGE_MAX_BYTES = 10 * 2**20
+FETCH_MAX_BYTES = 50 * 2**20  # `alo fetch`, one file the user asked for
 IMAGE_KEEP_SECONDS = 15 * 60  # long enough to look at it, then it's deleted
 
 
@@ -139,6 +140,7 @@ class Call:
         self.first_audio: float | None = None  # when the latest line's first sentence was ready
         self.speak_seq = 0  # bumped each time Claude starts a line
         self.interrupted = False  # the last line was cut off because the other person talked
+        self.yields = False  # in a group call: stop this line if someone talks over it
         self.music: music.Player | None = None  # `alo play`: a track playing under the call
         self.brain: Brain | None = None  # `alo talk`: the Claude process that holds the conversation
         self.said: list[str] = []  # their words since the last request handed over
@@ -454,6 +456,35 @@ class Daemon:
             for c in self._groups()
         ]
         return "\n".join(lines) or "NO_GROUPS", OK, None
+
+    async def cmd_who(self, group: str | None = None):
+        """Who is in a voice call right now: the followed groups' calls and the user's DM call."""
+        try:
+            channels = [self._find_group(group)] if group else [c for c in self._groups() if str(c.id) in self._followed()]
+        except LookupError as e:
+            return f"ERROR: {e}", ERROR, None
+        if not group:
+            channels.append(self.dm)
+        lines = []
+        for c in channels:
+            pc = getattr(c, "call", None)
+            there = pc.members if pc else []
+            if not there:
+                continue
+            names = []
+            for u in there:
+                name = "Claude (you)" if u.id == self.client.user.id else f"USER {u.name}" if u.id == self.uid else u.name
+                vs = pc.voice_state_for(u)
+                notes = [n for on, n in (
+                    (getattr(vs, "self_deaf", False), "deafened"),
+                    (getattr(vs, "self_mute", False) and not getattr(vs, "self_deaf", False), "muted"),
+                    (getattr(vs, "self_stream", False), "sharing the screen"),
+                ) if on]
+                names.append(name + (f" ({', '.join(notes)})" if notes else ""))
+            where = f'group "{self._group_name(c)}"' if c is not self.dm else "the DM with the user"
+            ringing = [u.name for u in pc.ringing if u.id != self.client.user.id]
+            lines.append(f"IN_CALL {where}: {', '.join(names)}" + (f"; still ringing: {', '.join(ringing)}" if ringing else ""))
+        return "\n".join(lines) or "NO_CALL", OK, None
 
     async def _ingest_other(self, msg):
         import discord
@@ -1284,6 +1315,42 @@ class Daemon:
             return f"ERROR: Discord refused the reaction: {e}", ERROR, None
         return ("REACTION_REMOVED" if remove else "REACTED"), OK, None
 
+    async def cmd_fetch(self, message: str, out: str, group: str | None = None):
+        """Download the files of one message into the folder `out`, only when the user asked for that
+        file: a friend's file is never saved on its own. Nothing is opened, unpacked or run."""
+        import discord
+
+        try:
+            channel = self._find_group(group) if group else self.dm
+            mid = await self._resolve_reply(channel, message, "fetch")
+            msg = next((m for m in [m async for m in channel.history(limit=HISTORY_MAX)] if m.id == mid), None)
+        except LookupError as e:
+            return f"ERROR: {e}", ERROR, None
+        except discord.HTTPException as e:
+            return f"ERROR: couldn't read the message from Discord: {e}", ERROR, None
+        atts = self._attachments(msg) if msg else []
+        if not atts:
+            return "ERROR: that message has no attachment (only the last 100 messages are searched)", ERROR, None
+        big = [a.filename for a in atts if (a.size or 0) > FETCH_MAX_BYTES]
+        if big:
+            return f"ERROR: over {FETCH_MAX_BYTES // 2**20} MB: {', '.join(big)}", ERROR, None
+        folder = Path(out).expanduser()
+        folder.mkdir(parents=True, exist_ok=True)
+        lines = []
+        for att in atts:
+            # the name comes from someone else: keep only plain characters, and never overwrite
+            name = re.sub(r"[^\w.-]", "_", Path(att.filename).name).lstrip(".") or "file"
+            path = folder / name
+            if path.exists():
+                path = folder / f"{att.id}_{name}"
+            try:
+                await att.save(path)
+            except Exception as e:
+                return "\n".join(lines + [f"ERROR: {att.filename}: download failed: {e}"]), ERROR, None
+            os.chmod(path, 0o600)
+            lines.append(f"FETCHED {path} ({path.stat().st_size} bytes)")
+        return "\n".join(lines), OK, None
+
     async def cmd_inbox(self):
         msgs = list(self.inbox)
         if not msgs:
@@ -1709,8 +1776,10 @@ class Daemon:
                     return
                 yield await mlx_worker.run(self.speaker.sentence, piece, self._piece_lang(piece, lang))
 
+        # In a group someone is nearly always talking, so there the line goes on unless `say --yield` asked otherwise.
+        stop = call.listener.barging_in if call.yields or not call.group else None
         try:
-            call.interrupted = await play_stream(call.vc, first, rest(), interrupted=call.listener.barging_in)
+            call.interrupted = await play_stream(call.vc, first, rest(), interrupted=stop)
         except Exception:
             if call.ended:
                 return False
@@ -1957,12 +2026,13 @@ class Daemon:
             log.exception("waking the recognizer")
         self._timing(kind="stt_wake", seconds=time.monotonic() - begun)
 
-    async def cmd_say(self, text: str, wait: float = 60, listen: bool = True, lang: str | None = None):
+    async def cmd_say(self, text: str, wait: float = 60, listen: bool = True, lang: str | None = None, yields: bool = False):
         async with self.call_lock:
             call = self._live_call()
             if not call:
                 return "NOT_IN_CALL (the call has ended; use `alo call` to ring again)", HUNG_UP, None
             t_cmd = since = time.monotonic()
+            call.yields = yields
             spoke = asyncio.create_task(self._speak_text(call, text, lang))
             while not spoke.done() and (call.first_audio or 0) < t_cmd:
                 await asyncio.sleep(0.02)

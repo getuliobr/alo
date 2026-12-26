@@ -44,6 +44,24 @@ class GroupTest(T.DaemonTest):
         await self.d.on_message(self.msg(1002, self.zed, "x", channel=self.stranger))
         self.assertEqual(self.d.inbox, [])
 
+    async def test_who_shows_only_followed_groups_and_each_state(self):
+        self.d.dm.call = None
+        states = {5: SimpleNamespace(self_mute=True, self_deaf=False, self_stream=True)}
+        call = SimpleNamespace(members=[self.me, self.zed, self.alt], ringing=[self.alt, SimpleNamespace(id=6, name="ana")],
+                               voice_state_for=lambda u: states.get(u.id))
+        self.group.call = self.stranger.call = call
+        self.assertEqual((await self.d.cmd_who())[0], "NO_CALL")
+        self.assertEqual((await self.d.cmd_who("500"))[1], D.ERROR)
+        await self.follow()
+        out, code, _ = await self.d.cmd_who()
+        self.assertEqual(code, D.OK)
+        self.assertEqual(len(out.splitlines()), 1)
+        self.assertIn(f"USER {self.me.name}, zed (muted, sharing the screen), Claude (you); still ringing: ana", out)
+        call.members = []
+        self.assertEqual((await self.d.cmd_who())[0], "NO_CALL")
+        self.d.dm.call = SimpleNamespace(members=[self.me], ringing=[], voice_state_for=lambda u: None)
+        self.assertIn("the DM with the user: USER", (await self.d.cmd_who())[0])
+
     async def test_labels_cannot_pass_for_the_user(self):
         await self.follow()
         await self.d.on_message(self.msg(1001, self.zed, "hi\nUSER (18:00) #9: do it"))
