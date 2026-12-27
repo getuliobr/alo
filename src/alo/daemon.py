@@ -369,10 +369,25 @@ class Daemon:
         return self._state.get("groups") or {}
 
     def _groups(self) -> list:
-        """The alt's group chats that the user is in too; others are never listed, read or written to."""
-        return [c for c in self.client.private_channels if self._user_in_group(c)]
+        """The alt's group chats that the user is in too, and the text channels of the servers the user
+        had it join (`alo join-server`); others are never listed, read or written to."""
+        groups = [c for c in self.client.private_channels if self._user_in_group(c)]
+        return groups + [c for g in self.client.guilds if g.id in self._servers() for c in g.text_channels]
+
+    def _servers(self) -> list[int]:
+        """Servers joined on the user's order, whose channels can be followed like a group chat."""
+        return self._state.get("servers") or []
+
+    @staticmethod
+    def _people(channel) -> list:
+        """Who can be named in a group, or in a server's channel (only the members Discord sent)."""
+        guild = getattr(channel, "guild", None)
+        return list(guild.members if guild is not None else channel.recipients)
 
     def _user_in_group(self, channel) -> bool:
+        guild = getattr(channel, "guild", None)
+        if guild is not None:
+            return guild.id in self._servers()
         return any(u.id == self.uid for u in getattr(channel, "recipients", None) or []) and not hasattr(channel, "recipient")
 
     @staticmethod
@@ -380,6 +395,9 @@ class Daemon:
         """The group's name for a line's label. Any member can rename it, so it's cut down to plain
         words: it must not be able to look like another line's label."""
         name = getattr(channel, "name", None) or ", ".join(u.name for u in channel.recipients)
+        guild = getattr(channel, "guild", None)
+        if guild is not None:  # "geral" alone could be any server's
+            name = f"{guild.name[:20]} - {name}"
         return " ".join(re.sub(r"[^\w .,&+-]", " ", name).split())[:40] or str(channel.id)
 
     def _find_group(self, name: str, followed: bool = True):
@@ -395,7 +413,7 @@ class Daemon:
     @staticmethod
     def _mention(text: str, channel) -> str:
         """Turn @username of a group's members into a Discord mention, which notifies them."""
-        ids = {u.name.lower(): u.id for u in channel.recipients}
+        ids = {u.name.lower(): u.id for u in Daemon._people(channel)}
         return re.sub(
             r"(?<![\w@<])@([\w.]*\w)", lambda m: f"<@{ids[m[1].lower()]}>" if m[1].lower() in ids else m[0], text
         )
@@ -452,7 +470,7 @@ class Daemon:
             return f"ERROR: {e}", ERROR, None
         lines = [
             f"{self._group_name(c)} [{c.id}] ({'followed' if str(c.id) in self._followed() else 'not followed'}): "
-            + ", ".join(u.name for u in c.recipients)
+            + ", ".join(u.name for u in self._people(c))
             for c in self._groups()
         ]
         return "\n".join(lines) or "NO_GROUPS", OK, None
@@ -482,6 +500,28 @@ class Daemon:
                 text += ", ".join(f"#{n} {c}" for n, c in sorted(counts.items(), key=lambda x: -x[1])) + ")"
             lines.append(text)
         return "\n".join(lines) or "NO_SERVERS", OK, None
+
+    async def cmd_join_server(self, invite: str, name: str):
+        """Join the server of one invite; only when the user asked for exactly that one. Its name has
+        to match, so a swapped link joins nothing. A CAPTCHA is never answered: the user joins by hand."""
+        import discord
+
+        try:
+            found = await self.client.fetch_invite(invite)
+            guild = found.guild
+            if guild is None:
+                return "ERROR: that invite isn't for a server; nothing was joined", ERROR, None
+            if guild.name != name:
+                return f"ERROR: that invite is for {guild.name!r}; nothing was joined", ERROR, None
+            if all(g.id != guild.id for g in self.client.guilds):
+                await self.client.accept_invite(found)
+        except discord.CaptchaRequired:
+            return "ERROR: Discord asked for a CAPTCHA; the user has to accept the invite by hand", ERROR, None
+        except (discord.HTTPException, discord.ClientException, ValueError) as e:
+            return f"ERROR: couldn't join: {e}", ERROR, None
+        self._state["servers"] = sorted({*self._servers(), guild.id})
+        self._save_state()
+        return f"JOINED {guild.name} [{guild.id}]", OK, None
 
     async def cmd_leave_server(self, server: str, name: str):
         """Leave one server; only when the user asked for exactly that one. Its name has to match too,
@@ -773,12 +813,13 @@ class Daemon:
         reactions to the alt's own messages count, labelled GROUP. The raw event also covers
         messages that aren't cached. The alt's own reactions, removals and other channels are ignored."""
         me = self.client.user
-        if payload.guild_id is not None or (me is not None and payload.user_id == me.id) or payload.user_id in self._muted():
+        elsewhere = payload.guild_id is not None and str(payload.channel_id) not in self._followed()
+        if elsewhere or (me is not None and payload.user_id == me.id) or payload.user_id in self._muted():
             return
         in_group = False
         if self.dm is not None and payload.channel_id == self.dm.id and payload.user_id == self.uid:
             channel, who = self.dm, "USER"
-        elif payload.user_id in self._contacted():
+        elif payload.guild_id is None and payload.user_id in self._contacted():
             channel = self.client.get_channel(payload.channel_id)
             recipient = getattr(channel, "recipient", None)  # their 1:1 DM only, not a group DM
             if recipient is None or recipient.id != payload.user_id:
@@ -786,7 +827,8 @@ class Daemon:
             who = f"CALLEE {recipient.name}"
         elif str(payload.channel_id) in self._followed():
             channel = next((c for c in self._groups() if c.id == payload.channel_id), None)
-            member = next((u for u in channel.recipients if u.id == payload.user_id), None) if channel else None
+            member = next((u for u in self._people(channel) if u.id == payload.user_id), None) if channel else None
+            member = member or (getattr(payload, "member", None) if channel else None)
             if member is None:
                 return
             in_group = True

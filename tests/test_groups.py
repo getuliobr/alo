@@ -24,7 +24,7 @@ class GroupTest(T.DaemonTest):
 
     def wire(self, d):
         chans = [self.group, self.stranger, SimpleNamespace(id=10, recipient=self.me, recipients=[self.me])]
-        d.client = mock.Mock(user=self.alt, private_channels=chans)
+        d.client = mock.Mock(user=self.alt, private_channels=chans, guilds=[])
         d.client.get_channel = lambda cid: next((c for c in chans if c.id == cid), None)
         d.user, d.dm = self.me, self.d.dm
 
@@ -194,6 +194,27 @@ class GroupTest(T.DaemonTest):
             self.assertEqual([x.delete.await_count for x in msgs], [1, 0, 0, 1])
             self.assertEqual((Path(tmp) / "erase-9.json").stat().st_mode & 0o777, 0o600)
             self.assertIn("DONE: 0 left, 0 failed", (await self.d.cmd_erase_mine("9", 2))[0])
+
+    async def test_a_joined_server_works_like_a_group_and_others_stay_unread(self):
+        guild = SimpleNamespace(id=9, name="Casa", members=[self.me, self.zed])
+        chan = SimpleNamespace(id=900, name="3d", guild=guild, last_message_id=1000, send=mock.AsyncMock())
+        guild.text_channels = [chan]
+        d, invite = self.d, SimpleNamespace(guild=guild)
+        d.client.fetch_invite, d.client.accept_invite = mock.AsyncMock(return_value=invite), mock.AsyncMock()
+        self.assertEqual((await d.cmd_join_server("abc", "Outra"))[1], D.ERROR)
+        d.client.accept_invite.assert_not_awaited()
+        d._state["groups"] = {"900": 1000}
+        d.client.guilds = [guild]
+        await d.on_message(self.msg(1001, self.zed, "x", channel=chan))
+        self.assertEqual(d.inbox, [])  # in the server, but not by the user's order
+        d.client.guilds = []
+        self.assertEqual((await d.cmd_join_server("abc", "Casa"))[0], "JOINED Casa [9]")
+        d.client.accept_invite.assert_awaited_once_with(invite)
+        d.client.guilds = [guild]
+        self.assertIn("Casa - 3d [900] (followed)", (await d.cmd_groups())[0])
+        await d.on_message(self.msg(1002, self.zed, "y", channel=chan))
+        await d.on_message(self.msg(1003, self.me, "z", channel=chan))
+        self.assertEqual([m["who"] for m in d.inbox], ['GROUP "Casa - 3d" MEMBER zed', 'GROUP "Casa - 3d" USER'])
 
     async def test_leave_server_needs_the_right_id_and_name(self):
         guild = SimpleNamespace(id=9, name="Casa", owner_id=5, leave=mock.AsyncMock())

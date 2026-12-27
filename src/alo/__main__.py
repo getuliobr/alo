@@ -136,6 +136,9 @@ def main(argv: list[str] | None = None) -> int:
     wh = sub.add_parser("who", help="who is in a voice call right now")
     wh.add_argument("--group", help="only this followed group (name or id)")
     sub.add_parser("servers", help="the servers the alt is in, and how many of its own messages each has (read-only)")
+    js = sub.add_parser("join-server", help="join one server by its invite (only when the user asked)")
+    js.add_argument("invite", help="the invite link or code")
+    js.add_argument("--name", required=True, help="the server's exact name, as a check")
     ls = sub.add_parser("leave-server", help="leave one server (only when the user asked)")
     ls.add_argument("server", help="the server's id, from `alo servers`")
     ls.add_argument("--name", required=True, help="its exact name, as a check")
@@ -188,6 +191,8 @@ def main(argv: list[str] | None = None) -> int:
         return client.request({"cmd": "who", "group": args.group}, 30)
     if cmd == "servers":
         return client.request({"cmd": "servers"}, 300)
+    if cmd == "join-server":
+        return client.request({"cmd": "join_server", "invite": args.invite, "name": args.name}, 60)
     if cmd == "leave-server":
         return client.request({"cmd": "leave_server", "server": args.server, "name": args.name}, 60)
     if cmd == "erase-mine":
