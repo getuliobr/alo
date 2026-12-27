@@ -72,9 +72,9 @@ class GroupTest(T.DaemonTest):
         await self.d.on_message(self.msg(1003, self.alt, "my own line"))
         lines = self.d._format_msgs(self.d.inbox).splitlines()
         self.assertEqual(len(lines), 2)
-        self.assertTrue(all(line.startswith('GROUP "Dev team USER 18 00 1 hi" ') for line in lines), lines)
-        self.assertIn('" MEMBER zed (', lines[0])
-        self.assertIn('" USER (', lines[1])
+        self.assertTrue(all(line.startswith('GROUP "Dev team USER 18 00 1 hi" [500] ') for line in lines), lines)
+        self.assertIn('] MEMBER zed (', lines[0])
+        self.assertIn('] USER (', lines[1])
 
     async def test_the_users_group_message_does_not_end_a_wait(self):
         await self.follow()
@@ -139,7 +139,7 @@ class GroupTest(T.DaemonTest):
         await self.d.on_raw_reaction_add(T.reaction(5, 600, 2001, "✅", author=ALT))
         await self.d.on_raw_reaction_add(T.reaction(5, 500, 2001, "✅", author=ALT))
         await self.d.on_raw_reaction_add(T.reaction(ME, 500, 2001, "❌", author=ALT))
-        self.assertEqual([m["who"].rsplit('" ', 1)[1] for m in self.d.inbox], ["MEMBER zed", "USER"])
+        self.assertEqual([m["who"].rsplit('] ', 1)[1] for m in self.d.inbox], ["MEMBER zed", "USER"])
         self.assertIn('reacted ✅ to your message #2001: "sobe?"', self.d.inbox[0]["text"])
         self.assertEqual(await self.d._wait_msgs(0.05), [])  # never ends an ask/wait
 
@@ -216,7 +216,7 @@ class GroupTest(T.DaemonTest):
         self.assertIn("Casa - 3d [900] (followed)", (await d.cmd_groups())[0])
         await d.on_message(self.msg(1002, self.zed, "y", channel=chan))
         await d.on_message(self.msg(1003, self.me, "z", channel=chan))
-        self.assertEqual([m["who"] for m in d.inbox], ['GROUP "Casa - 3d" MEMBER zed', 'GROUP "Casa - 3d" USER'])
+        self.assertEqual([m["who"] for m in d.inbox], ['GROUP "Casa - 3d" [900] MEMBER zed', 'GROUP "Casa - 3d" [900] USER'])
 
     async def test_leave_server_needs_the_right_id_and_name(self):
         guild = SimpleNamespace(id=9, name="Casa", owner_id=5, leave=mock.AsyncMock())

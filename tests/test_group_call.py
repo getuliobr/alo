@@ -69,7 +69,7 @@ class GroupCallTest(G.GroupTest):
         c.heard = [D.Heard("second", "pt", 2, 3, 5), D.Heard("first", "pt", 1, 4, ME), D.Heard("who", None, 5, 6, 0)]
         text, n = self.d._format_heard(c, None)
         self.assertEqual(text.splitlines(), [
-            'GROUP "Devs" USER [pt]: first', 'GROUP "Devs" MEMBER zed [pt]: second', 'GROUP "Devs" MEMBER (unknown speaker): who'])
+            'GROUP "Devs" [500] USER [pt]: first', 'GROUP "Devs" [500] MEMBER zed [pt]: second', 'GROUP "Devs" [500] MEMBER (unknown speaker): who'])
         self.assertEqual(n, 3)
 
     async def test_reply_comes_back_even_if_someone_never_stops_talking(self):
@@ -78,7 +78,7 @@ class GroupCallTest(G.GroupTest):
         now = D.time.monotonic()
         c.heard = [D.Heard("hi", "pt", now - 8, now - 7, 5)]
         out, code, _ = await self.d._collect_reply(c, now - 10, 30)
-        self.assertEqual((out, code), ('GROUP "Devs" MEMBER zed [pt]: hi', D.OK))
+        self.assertEqual((out, code), ('GROUP "Devs" [500] MEMBER zed [pt]: hi', D.OK))
 
     async def test_call_goes_on_until_only_the_alt_is_left(self):
         c = self.call()

@@ -154,9 +154,9 @@ class Call:
     def label(self, uid: int) -> str:
         """Who a line from this group call is from. Never plain USER, like the group's messages."""
         if uid == self.user_uid:
-            return f'GROUP "{self.group}" USER'
+            return f'GROUP "{self.group}" [{self.dm.id}] USER'
         who = next((u.name for u in self.dm.recipients if u.id == uid), "(unknown speaker)")
-        return f'GROUP "{self.group}" MEMBER {who}'
+        return f'GROUP "{self.group}" [{self.dm.id}] MEMBER {who}'
 
 
 class Daemon:
@@ -400,6 +400,11 @@ class Daemon:
             name = f"{guild.name[:20]} - {name}"
         return " ".join(re.sub(r"[^\w .,&+-]", " ", name).split())[:40] or str(channel.id)
 
+    @classmethod
+    def _group_tag(cls, channel) -> str:
+        """The name to read and the id to use: names repeat and change, ids don't."""
+        return f'"{cls._group_name(channel)}" [{channel.id}]'
+
     def _find_group(self, name: str, followed: bool = True):
         """The one group matching a name or id; with `followed`, only among those Claude follows."""
         groups = [c for c in self._groups() if not followed or str(c.id) in self._followed()]
@@ -427,7 +432,7 @@ class Daemon:
         if msg.id in self._delivered or any(m["id"] == msg.id for m in self.inbox):
             return
         if msg.type == discord.MessageType.call:
-            text = f'[started a call in the group; `alo call "..." --group "{self._group_name(msg.channel)}"` joins it]'
+            text = f'[started a call in the group; `alo call "..." --group {msg.channel.id}` joins it]'
         elif msg.type in (discord.MessageType.default, discord.MessageType.reply):
             text = msg.content or ""
             for u in getattr(msg, "mentions", None) or []:
@@ -444,7 +449,7 @@ class Daemon:
         who = "USER" if msg.author.id == self.uid else f"MEMBER {msg.author.name}"
         await self._add_inbox(
             msg.id, text or "[empty message]", msg.created_at,
-            who=f'GROUP "{self._group_name(msg.channel)}" {who}', group=str(msg.channel.id),
+            who=f'GROUP {self._group_tag(msg.channel)} {who}', group=str(msg.channel.id),
         )
 
     async def cmd_groups(self, follow: str | None = None, unfollow: str | None = None):
@@ -455,17 +460,17 @@ class Daemon:
             if follow:
                 c = self._find_group(follow, followed=False)
                 if str(c.id) in self._followed():
-                    return f"ALREADY_FOLLOWING {self._group_name(c)}", OK, None
+                    return f'ALREADY_FOLLOWING {self._group_tag(c)}', OK, None
                 start = c.last_message_id or discord.utils.time_snowflake(dt.datetime.now(dt.timezone.utc))
                 self._state["groups"] = self._followed() | {str(c.id): start}
                 self._save_state()
-                return f"FOLLOWING {self._group_name(c)}", OK, None
+                return f'FOLLOWING {self._group_tag(c)}', OK, None
             if unfollow:
                 c = self._find_group(unfollow)
                 self._state["groups"] = {k: v for k, v in self._followed().items() if k != str(c.id)}
                 self._save_state()
                 self.inbox = [m for m in self.inbox if m.get("group") != str(c.id)]
-                return f"UNFOLLOWED {self._group_name(c)}", OK, None
+                return f'UNFOLLOWED {self._group_tag(c)}', OK, None
         except LookupError as e:
             return f"ERROR: {e}", ERROR, None
         lines = [
@@ -638,7 +643,7 @@ class Daemon:
                     (getattr(vs, "self_stream", False), "sharing the screen"),
                 ) if on]
                 names.append(name + (f" ({', '.join(notes)})" if notes else ""))
-            where = f'group "{self._group_name(c)}"' if c is not self.dm else "the DM with the user"
+            where = f'group {self._group_tag(c)}' if c is not self.dm else "the DM with the user"
             ringing = [u.name for u in pc.ringing if u.id != self.client.user.id]
             lines.append(f"IN_CALL {where}: {', '.join(names)}" + (f"; still ringing: {', '.join(ringing)}" if ringing else ""))
         return "\n".join(lines) or "NO_CALL", OK, None
@@ -832,7 +837,7 @@ class Daemon:
             if member is None:
                 return
             in_group = True
-            who = f'GROUP "{self._group_name(channel)}" ' + ("USER" if member.id == self.uid else f"MEMBER {member.name}")
+            who = f'GROUP {self._group_tag(channel)} ' + ("USER" if member.id == self.uid else f"MEMBER {member.name}")
         else:
             return
         entry_id, now = self._synthetic_id(), dt.datetime.now(dt.timezone.utc)  # before any await: keeps order
@@ -1420,7 +1425,7 @@ class Daemon:
                 await self._send(self._mention(text, channel), files, channel, reply)
             except LookupError as e:
                 return f"ERROR: {e}", ERROR, None
-            return f"SENT to group {self._group_name(channel)}", OK, None
+            return f"SENT to group {self._group_tag(channel)}", OK, None
         if voice:
             return await self._send_voice(text, files, to, reply)
         try:
@@ -1716,7 +1721,7 @@ class Daemon:
         fmt = "%H:%M" if all(m.created_at.astimezone().date() == today for m in shown) else "%d/%m %H:%M"
         n = len(shown)
         lines = [
-            f"HISTORY: last {n} message{'s' * (n != 1)} in {f'the group {self._group_name(channel)}' if group else f'the DM with {self.user.name}'}, oldest first. "
+            f"HISTORY: last {n} message{'s' * (n != 1)} in {f'the group {self._group_tag(channel)}' if group else f'the DM with {self.user.name}'}, oldest first. "
             "Past messages, not new requests."
         ]
         reactions = await asyncio.gather(*(self._who_reacted(m, labels) for m in shown))
@@ -2089,7 +2094,7 @@ class Daemon:
         self._save_state()
         # What they sent that's still unread goes too.
         labels = {f"CALLEE {user.name}", f"FRIEND_REQUEST {user.name}"}
-        member = f'" MEMBER {user.name}'
+        member = f'] MEMBER {user.name}'
         self.inbox = [m for m in self.inbox if m["who"] not in labels and not m["who"].endswith(member)]
         return f"MUTED {user.name}", OK, None
 
