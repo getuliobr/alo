@@ -138,7 +138,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("servers", help="the servers the alt is in, and how many of its own messages each has (read-only)")
     js = sub.add_parser("join-server", help="join one server by its invite (only when the user asked)")
     js.add_argument("invite", help="the invite link or code")
-    js.add_argument("--name", required=True, help="the server's exact name, as a check")
+    js.add_argument("--name", required=True, help="the server's id or exact name, as a check")
     ls = sub.add_parser("leave-server", help="leave one server (only when the user asked)")
     ls.add_argument("server", help="the server's id, from `alo servers`")
     ls.add_argument("--name", required=True, help="its exact name, as a check")

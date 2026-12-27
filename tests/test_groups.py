@@ -208,9 +208,11 @@ class GroupTest(T.DaemonTest):
         await d.on_message(self.msg(1001, self.zed, "x", channel=chan))
         self.assertEqual(d.inbox, [])  # in the server, but not by the user's order
         d.client.guilds = []
-        self.assertEqual((await d.cmd_join_server("abc", "Casa"))[0], "JOINED Casa [9]")
+        self.assertEqual((await d.cmd_join_server("abc", "8"))[1], D.ERROR)
+        self.assertEqual((await d.cmd_join_server("abc", "9"))[0], "JOINED Casa [9]")
         d.client.accept_invite.assert_awaited_once_with(invite)
         d.client.guilds = [guild]
+        self.assertEqual((await d.cmd_join_server("abc", "Casa"))[0], "JOINED Casa [9]")
         self.assertIn("Casa - 3d [900] (followed)", (await d.cmd_groups())[0])
         await d.on_message(self.msg(1002, self.zed, "y", channel=chan))
         await d.on_message(self.msg(1003, self.me, "z", channel=chan))

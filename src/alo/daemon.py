@@ -502,8 +502,8 @@ class Daemon:
         return "\n".join(lines) or "NO_SERVERS", OK, None
 
     async def cmd_join_server(self, invite: str, name: str):
-        """Join the server of one invite; only when the user asked for exactly that one. Its name has
-        to match, so a swapped link joins nothing. A CAPTCHA is never answered: the user joins by hand."""
+        """Join the server of one invite; only when the user asked for exactly that one. Its name or
+        id has to match, so a swapped link joins nothing. A CAPTCHA is never answered: the user joins by hand."""
         import discord
 
         try:
@@ -511,8 +511,8 @@ class Daemon:
             guild = found.guild
             if guild is None:
                 return "ERROR: that invite isn't for a server; nothing was joined", ERROR, None
-            if guild.name != name:
-                return f"ERROR: that invite is for {guild.name!r}; nothing was joined", ERROR, None
+            if name.strip() not in (str(guild.id), guild.name):
+                return f"ERROR: that invite is for {guild.name!r} [{guild.id}]; nothing was joined", ERROR, None
             if all(g.id != guild.id for g in self.client.guilds):
                 await self.client.accept_invite(found)
         except discord.CaptchaRequired:
