@@ -130,7 +130,7 @@ class GroupTest(T.DaemonTest):
         self.assertEqual((await self.d.cmd_send("x", group="500", to="zed"))[1], D.ERROR)
 
     async def test_send_confirm_leaves_the_buttons_on(self):
-        sent = mock.Mock(add_reaction=mock.AsyncMock(), remove_reaction=mock.AsyncMock())
+        sent = mock.Mock(id=77, channel=mock.Mock(id=500), add_reaction=mock.AsyncMock(), remove_reaction=mock.AsyncMock())
         with mock.patch.object(self.d, "_find_group"), mock.patch.object(self.d, "_mention", return_value="x"), \
                 mock.patch.object(self.d, "_group_tag", return_value="g"), \
                 mock.patch.object(self.d, "_send", mock.AsyncMock(return_value=sent)):
@@ -143,6 +143,18 @@ class GroupTest(T.DaemonTest):
             out, code, _ = await self.d.cmd_send("x", group="500", confirm=True)
             self.assertIn("NOTE: couldn't put all of", out)
             self.assertEqual(code, D.OK)
+
+    async def test_old_buttons_come_off(self):
+        msg = mock.Mock(remove_reaction=mock.AsyncMock(side_effect=[RuntimeError("gone"), None]))
+        self.d.client = mock.Mock()
+        self.d.client.get_partial_messageable.return_value.get_partial_message.return_value = msg
+        now = D.time.time()
+        self.d._state["buttons"] = {"1": [500, now - D.BUTTONS_TTL - 5, ["✅", "❌"]], "2": [500, now, ["✅", "❌"]]}
+        with mock.patch.object(self.d, "_save_state"):
+            await self.d._expire_buttons()
+            await self.d._expire_buttons()
+        self.assertEqual(list(self.d._state["buttons"]), ["2"])
+        self.assertEqual(msg.remove_reaction.await_count, 2)
 
     async def test_only_reactions_to_our_own_group_messages_arrive(self):
         ours, theirs = self.msg(2001, self.alt, "sobe?"), self.msg(2002, self.zed, "oi")

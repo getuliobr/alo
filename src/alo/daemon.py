@@ -60,6 +60,7 @@ def _purge_images(max_age: float = IMAGE_KEEP_SECONDS) -> None:
             pass
 GIF_LINK = re.compile(r"https?://(?:www\.)?(?:tenor\.com|giphy\.com|media\.giphy\.com)/\S+")
 
+BUTTONS_TTL = 12 * 3600  # answer buttons come off a question after this, so nobody answers a stale one
 IDLE_EXIT = 2 * 3600  # daemon exits after this long with no requests and no call
 TALK_WORK_WAIT = 300.0  # silence `alo talk` allows while a request made on the call is still being worked on
 TELL_PAUSE = 1.5  # quiet after Claude's line before `alo tell` may bring up a result
@@ -1037,6 +1038,7 @@ class Daemon:
                 await self._tick()
                 if n % 300 == 0:  # every 30 s
                     _purge_images()
+                    await self._expire_buttons()
             except Exception:
                 log.exception("ticker")
 
@@ -1441,12 +1443,31 @@ class Daemon:
     async def _put_answers(self, sent, answers) -> str:
         """Put the answer reactions on a message of ours. Returns "" or a NOTE line if some didn't go on."""
         try:
+            self._state.setdefault("buttons", {})[str(sent.id)] = [sent.channel.id, time.time(), list(answers)]
+            self._save_state()
             for emoji in answers:
                 await sent.add_reaction(emoji)
         except Exception as e:
             log.warning("couldn't add the answer reactions", exc_info=True)
             return f"\nNOTE: couldn't put all of {'/'.join(answers)} on the question ({e}); they can still answer in text"
         return ""
+
+    async def _expire_buttons(self) -> None:
+        """Take our answer buttons off questions older than BUTTONS_TTL. Tried once: a message that
+        is gone, or a refusal, just drops the entry."""
+        old = {k: v for k, v in self._state.get("buttons", {}).items() if time.time() - v[1] > BUTTONS_TTL}
+        if not old or not self.client.is_ready():
+            return
+        for mid in old:
+            del self._state["buttons"][mid]
+        self._save_state()
+        for mid, (channel, _, emojis) in old.items():
+            msg = self.client.get_partial_messageable(channel).get_partial_message(int(mid))
+            for emoji in emojis:
+                try:
+                    await msg.remove_reaction(emoji, self.client.user)
+                except Exception:
+                    log.warning("couldn't take %s off the old question %s", emoji, mid, exc_info=True)
 
     async def _send_voice(self, text: str, files: list[str] | None, to: str | None, reply: str | None):
         """`send --voice`: speak TEXT with the call voice (current language, `pronounce` applied) and

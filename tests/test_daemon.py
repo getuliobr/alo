@@ -960,7 +960,7 @@ class ConfirmTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         await ReactionTest.asyncSetUp(self)
         self.sent_id = discord.utils.time_snowflake(dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=5))
-        self.question = SimpleNamespace(id=self.sent_id, add_reaction=mock.AsyncMock(), remove_reaction=mock.AsyncMock())
+        self.question = SimpleNamespace(id=self.sent_id, channel=self.d.dm, add_reaction=mock.AsyncMock(), remove_reaction=mock.AsyncMock())
         self.d._send = mock.AsyncMock(return_value=self.question)
         self.cache[self.sent_id] = dm_msg(self.sent_id, self.alt, self.d.dm, "Posso fazer o deploy?")
 

@@ -171,7 +171,7 @@ DMs work the same way: answer first, do anything long in a background subagent, 
 - For a yes/no question, prefer `alo ask --confirm "Posso fazer o deploy do site agora?"` over a plain `ask`. The question goes out with ✅ and ❌ already on it, and the user clicks one.
   - Only ✅ or ❌ on that question, or a message from the user, ends it. Their other reactions don't; they come back with the answer, or stay queued for `events`/`inbox` if it times out.
   - The first line is `CONFIRMED` (✅), `DECLINED` (❌) or `ANSWERED_IN_TEXT`, then the usual `SENT` and `USER …` lines. If they did more than one thing, the last one sets the first line, so read all the lines. With no answer in time it prints `SENT` then `NO_REPLY` (exit 4).
-  - The ✅ and ❌ stay on the question. A click after the wait is over arrives like any other reaction, in `events` or `inbox`.
+  - The ✅ and ❌ stay on the question for 12 hours at most, then come off by themselves. Once it is decided, or what it asks about changed, take them off with `alo react ID ✅ --remove` (and ❌), so nobody answers a stale question. A click after the wait is over arrives like any other reaction, in `events` or `inbox`.
   - For the user only, not with `--to`.
   - A ✅ approves exactly what the question said, nothing more. For anything destructive or irreversible, it's enough only if the question named that exact action. Otherwise ask again, naming it.
 - When the user should pick one of a few options, prefer `alo ask "Qual caminho?" --choices "Corrigir agora" "Deixar pra amanhã" "Reverter"`. Put the question first and the options after `--choices`.
