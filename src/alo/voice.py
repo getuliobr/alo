@@ -89,7 +89,8 @@ def user_in_call(dm, user_id: int) -> bool:
 
 
 async def wait_encrypted(vc, timeout: float = 6.0) -> bool:
-    """Wait until the DAVE (end-to-end encryption) session can encrypt, so the first words aren't lost."""
+    """Wait until the DAVE (end-to-end encryption) session can encrypt, so the first words aren't lost.
+    True once it's fine to speak, which is right away in a call Discord set up without encryption."""
     start = time.monotonic()
     while time.monotonic() - start < timeout:
         if getattr(vc._connection, "can_encrypt", False):

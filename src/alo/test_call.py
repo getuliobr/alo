@@ -59,8 +59,8 @@ async def _flow(client, cfg: dict, ring_timeout: float, lang: str, diag: bool = 
 
     listener = Listener(uid, keep_packet_log=True)
     listener.attach(vc)
-    encrypted = await wait_encrypted(vc)
-    say(f"End-to-end encryption ready: {encrypted}.")
+    await wait_encrypted(vc)
+    say(f"End-to-end encryption ready: {vc._connection.can_encrypt}.")
 
     connected = lambda: user_in_call(dm, uid) and vc.is_connected()
     say("Playing greeting...")

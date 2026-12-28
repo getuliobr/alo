@@ -439,11 +439,14 @@ class Daemon:
 
         return getattr(channel, "type", None) == discord.ChannelType.stage_voice
 
+    def _followed_chats(self) -> list:
+        """The followed group chats that can hold a call: a server's text channels can't."""
+        return [c for c in self._groups() if str(c.id) in self._followed() and getattr(c, "guild", None) is None]
+
     def _find_call(self, name: str):
         """The one place for a group call matching a name or id: a followed group chat, or a voice
         channel of a joined server (those needn't be followed: following is for text)."""
-        places = [c for c in self._groups() if str(c.id) in self._followed() and getattr(c, "guild", None) is None]
-        places += self._voice_channels()
+        places = self._followed_chats() + self._voice_channels()
         key = name.strip().lower()
         match = [c for c in places if key in (str(c.id), self._group_name(c).lower())]
         if len(match) != 1:
@@ -705,7 +708,7 @@ class Daemon:
         """Who is in a voice call right now: the followed groups' calls, the voice channels of joined
         servers and the user's DM call."""
         try:
-            channels = [self._find_call(group)] if group else [c for c in self._groups() if str(c.id) in self._followed()]
+            channels = [self._find_call(group)] if group else self._followed_chats()
         except LookupError as e:
             return f"ERROR: {e}", ERROR, None
         if not group:
@@ -1135,10 +1138,10 @@ class Daemon:
                 if snap:
                     asyncio.create_task(self._check_turn(call, *snap))
             self._drain(call)
-            if not call.vc.is_connected():
-                await self._end_call(call, "dropped")
-            elif self._was_moved(call):
+            if self._was_moved(call):  # first: the voice client also reconnects when it's moved
                 await self._end_call(call, "moved to another channel")
+            elif not call.vc.is_connected():
+                await self._end_call(call, "dropped")
             elif not self._someone_there(call):
                 call.left_since = call.left_since or now
                 if now - call.left_since >= HANGUP_DEBOUNCE:

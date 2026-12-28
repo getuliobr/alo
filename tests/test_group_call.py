@@ -278,6 +278,8 @@ class ServerVoiceTest(G.GroupTest):
         line = 'IN_CALL voice channel "Casa - geral" [901]: USER me, zed (muted)'
         self.assertEqual((await self.d.cmd_who())[0], line)
         self.assertEqual((await self.d.cmd_who("901"))[0], line)
+        await self.d.cmd_groups(follow="900")  # a followed text channel has no call to show
+        self.assertEqual((await self.d.cmd_who())[:2], (line, D.OK))
         out = (await self.d.cmd_groups())[0].splitlines()
         self.assertIn("Casa - geral [901] (voice channel): in it now: me, zed", out)
         self.assertIn("Casa - palco [903] (stage channel, can't be joined): in it now: nobody", out)
