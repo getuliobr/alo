@@ -129,11 +129,12 @@ def stop() -> int:
     return code
 
 
-def events() -> int:
+def events(quiet_groups: bool = False) -> int:
     """Stream the user's DMs, one line each, until the daemon goes away. Made for Claude Code's Monitor."""
+    req = {"cmd": "events"} | ({"quiet_groups": True} if quiet_groups else {})
     ensure_daemon()
     s = _connect(None)
-    s.sendall(json.dumps({"cmd": "events"}).encode() + b"\n")
+    s.sendall(json.dumps(req).encode() + b"\n")
     f = s.makefile("rb")
     try:
         for raw in f:

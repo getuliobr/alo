@@ -8,6 +8,7 @@ Started on demand by the CLI; exits after a couple of idle hours.
 from __future__ import annotations
 
 import asyncio
+import collections
 import datetime as dt
 import fcntl
 import io
@@ -66,6 +67,8 @@ IDLE_EXIT = 2 * 3600  # daemon exits after this long with no requests and no cal
 TALK_WORK_WAIT = 300.0  # silence `alo talk` allows while a request made on the call is still being worked on
 TELL_PAUSE = 1.5  # quiet after Claude's line before `alo tell` may bring up a result
 CATCH_UP_MAX = 500  # messages read back per chat after a restart or a reconnect
+HELD_MAX = 100  # `events --quiet-groups`: held messages kept per channel; older ones are only counted
+CONTEXT_MAX = 20  # held messages given at once, in front of the message that gets through
 CATCH_UP_RETRY = (5, 30, 120)  # seconds between tries when reading the user's DM back fails
 ASK_CLAIM = 15.0  # an `ask --to` reply its CLI never confirmed goes to `alo events` after this long
 TALK_MIN = 5.0  # `alo talk` resumes the conversation for at least this long
@@ -197,6 +200,9 @@ class Daemon:
         self.lang: str | None = cfg.get("lang")
         self.active_requests = 0
         self.event_streams = 0  # open `alo events` streams; not requests, so they don't block idle exit
+        self.quiet_streams = 0  # those of them opened with --quiet-groups
+        bots = cfg.get("quiet_bots") or []
+        self.quiet_bots = {str(b) for b in (bots if isinstance(bots, list) else [bots])}
         self.msg_waiters = 0  # ask/wait calls in progress; the events stream leaves the user's messages to them
         self.asking: dict[int, list] = {}  # friend id -> their DMs held for the `ask --to` waiting on them
         self._ingesting: set[int] = set()  # ids of the user's DMs still downloading/transcribing
@@ -334,7 +340,8 @@ class Daemon:
             if channel is None:
                 continue  # the alt left the group, or was removed
             try:
-                async for msg in channel.history(limit=CATCH_UP_MAX, after=discord.Object(id=last_seen), oldest_first=True):
+                # Held messages keep the cutoff back: they must not use up the room for the missed ones.
+                async for msg in channel.history(limit=CATCH_UP_MAX + HELD_MAX, after=discord.Object(id=last_seen), oldest_first=True):
                     await self.on_message(msg)
             except Exception:
                 log.warning("couldn't catch up on group %s", gid, exc_info=True)
@@ -534,6 +541,7 @@ class Daemon:
             return
         if msg.id in self._delivered or any(m["id"] == msg.id for m in self.inbox):
             return
+        for_other = False
         if msg.type == discord.MessageType.call:
             text = f'[started a call in the group; `alo call "..." --group {msg.channel.id}` joins it]'
         elif msg.type in (discord.MessageType.default, discord.MessageType.reply):
@@ -544,7 +552,9 @@ class Daemon:
             # Files are untrusted, like a friend's: only images are saved.
             notes = [await self._save_image(att, msg.id) for att in self._attachments(msg)]
             notes += await self._sticker_images(msg) + await self._gif_previews(msg)
-            text = " ".join(filter(None, [await self._reply_context(msg), text, *self._extras(msg), *notes]))
+            orig = await self._original(msg)
+            for_other = self._for_other(msg, orig)
+            text = " ".join(filter(None, [self._reply_note(msg, orig), text, *self._extras(msg), *notes]))
         else:
             return  # joins, renames, pins
         if msg.author.id in self._muted() or str(msg.channel.id) not in self._followed():
@@ -552,7 +562,87 @@ class Daemon:
         who = "USER" if msg.author.id == self.uid else f"MEMBER {msg.author.name}"
         await self._add_inbox(
             msg.id, text or "[empty message]", msg.created_at,
-            who=f'GROUP {self._group_tag(msg.channel)} {who}', group=str(msg.channel.id),
+            who=f'GROUP {self._group_tag(msg.channel)} {who}', group=str(msg.channel.id), for_other=for_other,
+        )
+
+    def _for_other(self, msg, orig) -> bool:
+        """Whether a group message is clearly not for Claude: a member talking to someone else, or a
+        known bot (`quiet_bots`). `orig` comes from `_original`. In doubt it's False."""
+        me = self.client.user.id
+        mentioned = {u.id for u in getattr(msg, "mentions", None) or []}
+        # A mention sent without a ping may be only in the text. That counts for the alt, not for others.
+        named = me in mentioned or me in (getattr(msg, "raw_mentions", None) or [])
+        if msg.author.id == self.uid or named or getattr(msg, "mention_everyone", False) or orig is False:
+            return False
+        roles = set(getattr(msg, "raw_role_mentions", None) or [])
+        if roles:
+            alt = getattr(getattr(msg.channel, "guild", None), "me", None)
+            if alt is None or roles & {role.id for role in alt.roles}:
+                return False
+        if orig is not None:
+            if orig.author.id == me:
+                return False
+            mentioned.add(orig.author.id)
+        return bool(mentioned - {msg.author.id}) or str(msg.author.id) in self.quiet_bots
+
+    @staticmethod
+    def _channel_of(m: dict) -> str | None:
+        """The followed channel an inbox entry came from, also for a reaction there."""
+        return m.get("group") or (m.get("reaction") or {}).get("channel")
+
+    def _left_out(self) -> dict[str, int]:
+        """Channel id -> held messages dropped past HELD_MAX that Claude hasn't been told about."""
+        return self._state.get("left_out") or {}
+
+    def _hold_cutoff_back(self, gid: str) -> bool:
+        """Keep a channel's catch-up cutoff before its oldest held message, so that a restart finds it."""
+        held = [m["id"] for m in self.inbox if m.get("for_other") and m["group"] == gid]
+        if not held or self._followed().get(gid, 0) < min(held):
+            return False
+        self._state["groups"][gid] = min(held) - 1
+        return True
+
+    def _held(self) -> list[dict]:
+        """Held messages that no stream is writing right now."""
+        now = time.monotonic()
+        return [m for m in self.inbox if m.get("for_other") and now - m.get("claimed", -HANDOFF_CLAIM) >= HANDOFF_CLAIM]
+
+    def _overflow(self) -> dict[str, list[dict]]:
+        """Each channel's oldest held messages past HELD_MAX. Only while every open stream is a quiet
+        one: otherwise they're about to be delivered, or `alo inbox` is the one to show them."""
+        if not self.quiet_streams or self.quiet_streams != self.event_streams:
+            return {}
+        held: dict[str, list[dict]] = {}
+        for m in self._held():
+            held.setdefault(m["group"], []).append(m)
+        return {gid: ms[:-HELD_MAX] for gid, ms in held.items() if len(ms) > HELD_MAX}
+
+    def _drop_overflow(self) -> None:
+        """Drop them, keeping the count. The cutoff does move past these: catch-up reads a limited
+        number of messages from it, and would otherwise never get to the newest ones."""
+        over = self._overflow()
+        for gid, dropped in over.items():
+            ids = {m["id"] for m in dropped}
+            self.inbox = [m for m in self.inbox if m["id"] not in ids]
+            self._state["left_out"] = self._left_out() | {gid: self._left_out().get(gid, 0) + len(ids)}
+            if gid in self._followed():
+                oldest = min(m["id"] for m in self.inbox if m.get("group") == gid)
+                self._state["groups"][gid] = max(self._followed()[gid], oldest - 1)
+        if over:
+            self._save_state()
+
+    def _with_context(self, msgs: list[dict]) -> tuple[list[dict], list[dict]]:
+        """`msgs` plus the held messages before them in the same channels: (all of them, those to
+        show). Only the newest CONTEXT_MAX held ones of each channel are shown."""
+        last = {self._channel_of(m): m["id"] for m in msgs}  # sorted by id
+        before: dict[str, list[dict]] = {}
+        for m in self._held():
+            if m["id"] < last.get(m["group"], 0):
+                before.setdefault(m["group"], []).append(m)
+        key = lambda m: m["id"]
+        return (
+            sorted(msgs + [m for ms in before.values() for m in ms], key=key),
+            sorted(msgs + [m for ms in before.values() for m in ms[-CONTEXT_MAX:]], key=key),
         )
 
     async def cmd_groups(self, follow: str | None = None, unfollow: str | None = None):
@@ -572,6 +662,8 @@ class Daemon:
             if unfollow:
                 c = self._find_group(unfollow)
                 self._state["groups"] = {k: v for k, v in self._followed().items() if k != str(c.id)}
+                if str(c.id) in self._left_out():
+                    del self._state["left_out"][str(c.id)]
                 self._save_state()
                 self.inbox = [m for m in self.inbox if m.get("group") != str(c.id)]
                 return f'UNFOLLOWED {self._group_tag(c)}', OK, None
@@ -972,6 +1064,8 @@ class Daemon:
         if msg is not None:
             text += f': "{self._snippet(msg)}"'
         reaction = {"message_id": payload.message_id, "emoji": emoji}  # what `ask --confirm` looks for
+        if in_group:
+            reaction["channel"] = str(payload.channel_id)
         if payload.user_id in self._muted():
             return  # muted while the message was being fetched
         await self._add_inbox(entry_id, text + "]", now, who=who, reaction=reaction)
@@ -1030,18 +1124,27 @@ class Daemon:
 
     async def _reply_context(self, msg) -> str:
         """'[replying to Claude: "..."]' when the message is a Discord reply, else ''."""
+        return self._reply_note(msg, await self._original(msg))
+
+    def _reply_note(self, msg, orig) -> str:
+        if orig is None:
+            return ""
+        return self._replying_to(msg, orig) if orig else "[replying to a message that's no longer available]"
+
+    async def _original(self, msg):
+        """The message `msg` replies to: None if it isn't a reply, False if that message can't be read."""
         import discord
 
         ref = getattr(msg, "reference", None)
         if ref is None or ref.message_id is None or self._is_forward(msg):
-            return ""
+            return None
         orig = ref.resolved if isinstance(ref.resolved, discord.Message) else None
         if orig is None:
             try:
                 orig = await msg.channel.fetch_message(ref.message_id)
             except Exception:
-                return "[replying to a message that's no longer available]"
-        return self._replying_to(msg, orig)
+                return False
+        return orig
 
     def _replying_to(self, msg, orig, labels: dict[int, str] | None = None) -> str:
         """'[replying to WHO: "..."]' for `msg`, a reply to `orig`. `labels` names authors by id."""
@@ -1116,7 +1219,7 @@ class Daemon:
 
     async def _add_inbox(
         self, msg_id: int, text: str, created: dt.datetime, who: str = "USER", reaction: dict | None = None,
-        group: str | None = None,
+        group: str | None = None, for_other: bool = False,
     ):
         async with self.inbox_cond:
             # Startup catch-up and the live gateway can both deliver the same message. Dedupe by
@@ -1129,10 +1232,14 @@ class Daemon:
                 entry["reaction"] = reaction
             if group:
                 entry["group"] = group
+            if for_other:
+                entry["for_other"] = True  # `events --quiet-groups` holds it
             if msg_id in self._claim_ids:
                 entry["claimed"] = time.monotonic()
             self.inbox.append(entry)
             self.inbox.sort(key=lambda m: m["id"])
+            if for_other and self._hold_cutoff_back(group):  # it took longer to arrive than a later one
+                self._save_state()
             if who == "USER":
                 self.last_message_at = time.monotonic()  # ask/wait's grace period follows the user's messages only
             self.inbox_cond.notify_all()
@@ -1349,7 +1456,7 @@ class Daemon:
                 return  # a liveness probe from the CLI
             req = json.loads(line)
             if req.get("cmd") == "events":
-                await self._stream_events(reader, writer)
+                await self._stream_events(reader, writer, quiet=req.get("quiet_groups") is True)
                 return
             self.active_requests += 1
             self.last_request = time.monotonic()
@@ -1424,21 +1531,38 @@ class Daemon:
                 return m.id
         raise LookupError(f"no recent message in this DM matches {flag} {reply!r}")
 
-    def _format_msgs(self, msgs: list[dict], before_id: int | None = None) -> str:
+    def _format_msgs(self, msgs: list[dict], before_id: int | None = None, left_out: dict[str, int] | None = None, quiet: bool = False) -> str:
+        """One line per message. `left_out` counts the held messages not shown, per channel; `quiet`
+        marks the held ones as context. The mark opens the line, where no member's text can be."""
         lines = []
+        left_out = dict(self._left_out() if left_out is None else left_out)
         for m in msgs:
+            n = left_out.pop(self._channel_of(m), 0)
+            if n:
+                lines.append(
+                    f"CONTEXT {m['who'].split('] ')[0]}]: {n} older message(s) to others left out; "
+                    f"`alo history --group {self._channel_of(m)}` shows the latest ones (-n {HISTORY_MAX} at most)"
+                )
             tag = " (sent before your message)" if before_id and m["id"] < before_id else ""
-            text = " ⏎ ".join(m["text"].splitlines())
-            lines.append(f"{m.get('who', 'USER')} ({m['at']}) #{str(m['id'])[-4:]}{tag}: {text}")
+            mark = "CONTEXT " if quiet and m.get("for_other") else ""
+            line = f"{mark}{m.get('who', 'USER')} ({m['at']}) #{str(m['id'])[-4:]}{tag}: {m['text']}"
+            lines.append(" ⏎ ".join(line.splitlines()))
         return "\n".join(lines)
 
     def _commit_msgs(self, msgs: list[dict]):
+        told = {gid: n for gid, n in self._left_out().items() if any(self._channel_of(m) == gid for m in msgs)}
+
         def commit():
             ids = {m["id"] for m in msgs}
             self.inbox = [m for m in self.inbox if m["id"] not in ids]
             for m in msgs:
                 if m.get("group") in self._followed():
                     self._state["groups"][m["group"]] = max(self._state["groups"][m["group"]], m["id"])
+            for gid in {m["group"] for m in msgs if m.get("group")}:
+                self._hold_cutoff_back(gid)
+            if told:  # more may have been dropped since
+                left = {gid: n - told.get(gid, 0) for gid, n in self._left_out().items()}
+                self._state["left_out"] = {gid: n for gid, n in left.items() if n > 0}
             if msgs:
                 self._mark_delivered(ids)
 
@@ -1497,12 +1621,15 @@ class Daemon:
         callee = with_callee and self.event_streams == 0
         return [m for m in self.inbox if m["who"] == "USER" or callee]
 
-    async def _stream_events(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+    async def _stream_events(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, quiet: bool = False):
         """`alo events`: push one line per DM / incoming call as it arrives, for Claude Code's Monitor.
 
         Each message is marked read once written. While an ask/wait is in progress, the user's
         messages are left for it instead, so the same message is never delivered twice; CALLEE
         entries still come here, since ask/wait don't take them.
+
+        With `quiet` (--quiet-groups), group messages that are clearly for someone else wait, unread,
+        and go out marked CONTEXT in front of the next event of the same channel.
 
         Not counted in active_requests: an open stream must not keep a call from idling out or the
         daemon from exiting (the stream then ends and the CLI prints EVENTS_STREAM_ENDED).
@@ -1512,7 +1639,8 @@ class Daemon:
             now = time.monotonic()
             return [
                 m for m in self.inbox
-                if (self.msg_waiters == 0 or m["who"] != "USER") and now - m.get("claimed", -ASK_CLAIM) >= ASK_CLAIM
+                # Held ones must not count here: this is what wakes the loop up.
+                if not (quiet and m.get("for_other")) and (self.msg_waiters == 0 or m["who"] != "USER") and now - m.get("claimed", -ASK_CLAIM) >= ASK_CLAIM
             ]
 
         async def send_handoffs() -> None:
@@ -1526,33 +1654,53 @@ class Daemon:
                 raise
             self._drop_handoffs(claimed)
 
+        def due() -> bool:
+            return bool(ready() or self._unclaimed() or (quiet and self._overflow()))
+
         self.event_streams += 1
+        self.quiet_streams += quiet
         eof = asyncio.create_task(reader.read())  # completes when the CLI side disconnects
         try:
-            writer.write(b"LISTENING for Discord messages from the user\n")
+            note = " (quiet groups: messages to others wait as CONTEXT)" if quiet else ""
+            writer.write(f"LISTENING for Discord messages from the user{note}\n".encode())
             await writer.drain()
             while not eof.done():
                 async with self.inbox_cond:
                     try:
-                        await asyncio.wait_for(self.inbox_cond.wait_for(lambda: bool(ready() or self._unclaimed())), timeout=1.0)
+                        await asyncio.wait_for(self.inbox_cond.wait_for(due), timeout=1.0)
                     except asyncio.TimeoutError:
                         continue
-                    msgs = ready()
-                if self._unclaimed():
-                    await send_handoffs()
-                if not msgs:
-                    continue
-                lines = self._format_msgs(msgs).splitlines()
-                # One event per message: fold any newline inside a message onto one line.
-                out = "".join(line + "\n" for line in lines)
-                writer.write(out.encode())
-                await writer.drain()
-                self._commit_msgs(msgs)()
+                    msgs = shown = ready()
+                    left_out = self._left_out()
+                    if quiet:
+                        msgs, shown = self._with_context(msgs)
+                        cut = collections.Counter(self._channel_of(m) for m in msgs)
+                        cut.subtract(self._channel_of(m) for m in shown)
+                        left_out = {gid: left_out.get(gid, 0) + n for gid, n in cut.items()}
+                    for m in msgs:
+                        m["claimed"] = time.monotonic()  # another open stream leaves them alone meanwhile
+                    commit = self._commit_msgs(msgs)
+                    if quiet:
+                        self._drop_overflow()
+                try:
+                    if self._unclaimed():
+                        await send_handoffs()
+                    if not msgs:
+                        continue
+                    # One event per message: _format_msgs folds any newline inside a message onto one line.
+                    writer.write((self._format_msgs(shown, left_out=left_out, quiet=quiet) + "\n").encode(errors="replace"))
+                    await writer.drain()
+                except BaseException:
+                    for m in msgs:
+                        m.pop("claimed", None)
+                    raise
+                commit()
         except (ConnectionError, BrokenPipeError):
             pass
         finally:
             eof.cancel()
             self.event_streams -= 1
+            self.quiet_streams -= quiet
             self.last_request = time.monotonic()
             try:
                 writer.close()
