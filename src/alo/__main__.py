@@ -82,6 +82,7 @@ def main(argv: list[str] | None = None) -> int:
     se.add_argument("--group", help="send to a followed group chat instead (name or id, see `alo groups`)")
     se.add_argument("--reply", help="reply to a message: the #id shown in events/inbox/history output (e.g. 4821) or 'last'")
     se.add_argument("--voice", action="store_true", help="send TEXT as a Discord voice message, spoken in the call voice (short messages)")
+    se.add_argument("--confirm", action="store_true", help="put ✅ and ❌ on it to click; returns right away, the click arrives in events (not with --voice)")
 
     a = sub.add_parser("ask", help="send a DM and wait for the user's reply")
     a.add_argument("text", help="message ('-' reads stdin)")
@@ -213,6 +214,8 @@ def main(argv: list[str] | None = None) -> int:
             req["group"] = args.group
         if args.voice:
             req["voice"] = True  # only when set: a daemon running older code then still takes plain sends
+        if args.confirm:
+            req["confirm"] = True
         return client.request(req, 180 if args.voice else 60)  # the first voice message loads the TTS model
     if cmd == "ask":
         timeout = min(args.timeout, MAX_WAIT)

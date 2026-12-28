@@ -951,7 +951,7 @@ class HistoryTest(unittest.IsolatedAsyncioTestCase):
 
 class ConfirmTest(unittest.IsolatedAsyncioTestCase):
     """`ask --confirm`: ✅/❌ put on the question, which answers end it, and the alt's own reactions
-    taken off afterwards whatever happened."""
+    left on for a late click."""
 
     make_daemon = DaemonTest.make_daemon
     add = DaemonTest.add
@@ -974,11 +974,9 @@ class ConfirmTest(unittest.IsolatedAsyncioTestCase):
         self.d.last_message_at = 0  # skip the 3 s "still typing" grace
         return await asyncio.wait_for(task, 2)
 
-    def assert_reactions_cleaned_up(self):
+    def assert_reactions_stay(self):
         self.assertEqual(self.question.add_reaction.await_args_list, [mock.call("✅"), mock.call("❌")])
-        self.assertEqual(
-            self.question.remove_reaction.await_args_list, [mock.call("✅", self.alt), mock.call("❌", self.alt)]
-        )
+        self.question.remove_reaction.assert_not_awaited()  # still there for a late click
 
     async def test_check_confirms(self):
         out, code, commit = await self.answer(await self.ask(), reaction(ME, 10, message_id=self.sent_id, emoji="✅"))
@@ -986,7 +984,7 @@ class ConfirmTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(lines[:2], ["CONFIRMED", "SENT"])
         self.assertIn('[reacted ✅ to your message', lines[2])
         self.assertEqual(code, D.OK)
-        self.assert_reactions_cleaned_up()
+        self.assert_reactions_stay()
         commit()
         self.assertEqual(self.d.inbox, [])
 
@@ -994,7 +992,7 @@ class ConfirmTest(unittest.IsolatedAsyncioTestCase):
         out, code, _ = await self.answer(await self.ask(), reaction(ME, 10, message_id=self.sent_id, emoji="❌"))
         self.assertEqual(out.splitlines()[0], "DECLINED")
         self.assertEqual(code, D.OK)
-        self.assert_reactions_cleaned_up()
+        self.assert_reactions_stay()
 
     async def test_the_last_answer_counts(self):
         out, _, _ = await self.answer(
@@ -1012,7 +1010,7 @@ class ConfirmTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out.splitlines()[:2], ["ANSWERED_IN_TEXT", "SENT"])
         self.assertIn("só depois das 18h", out)
         self.assertEqual(code, D.OK)
-        self.assert_reactions_cleaned_up()
+        self.assert_reactions_stay()
 
     async def test_other_reactions_do_not_end_it_and_stay_queued(self):
         other = self.sent_id - 50  # an older message
@@ -1028,7 +1026,7 @@ class ConfirmTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out, "SENT\nNO_REPLY (waited 1s)")
         self.assertEqual((code, commit), (D.SILENCE, None))
         self.assertEqual(len(self.d.inbox), 2)  # kept for inbox/events
-        self.assert_reactions_cleaned_up()
+        self.assert_reactions_stay()
 
     async def test_stray_reactions_come_along_with_the_answer(self):
         task = await self.ask()
@@ -1066,23 +1064,6 @@ class ConfirmTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(stream.cancel)
         return writer
 
-    async def test_events_stream_does_not_take_the_answer_while_reactions_come_off(self):
-        writer = self.open_stream()
-
-        async def slow(*a):
-            await asyncio.sleep(0.05)  # a real HTTP call yields to the loop
-
-        self.question.remove_reaction.side_effect = slow
-        task = asyncio.create_task(self.ask_and_commit())
-        await asyncio.sleep(0.05)
-        await self.dispatch(reaction(ME, 10, message_id=self.sent_id, emoji="✅"))
-        self.d.last_message_at = 0
-        out, code = await asyncio.wait_for(task, 2)
-        self.assertEqual(out.splitlines()[0], "CONFIRMED")
-        await asyncio.sleep(0.1)
-        self.assertNotIn("✅".encode(), writer.data)  # delivered once, by the ask
-        self.assertEqual(self.d.inbox, [])
-
     async def test_a_click_while_the_reactions_go_on_still_answers(self):
         writer = self.open_stream()
 
@@ -1104,14 +1085,6 @@ class ConfirmTest(unittest.IsolatedAsyncioTestCase):
             out, _, _ = await self.answer(await self.ask(), reaction(ME, 10, message_id=self.sent_id, emoji="✅"))
         self.assertEqual(out.splitlines()[0], "CONFIRMED")
 
-    async def test_removal_failure_keeps_the_answer(self):
-        refusal = discord.HTTPException(SimpleNamespace(status=500, reason="oops"), "server error")
-        self.question.remove_reaction.side_effect = refusal
-        out, code, _ = await self.answer(await self.ask(), reaction(ME, 10, message_id=self.sent_id, emoji="✅"))
-        self.assertEqual(out.splitlines()[0], "CONFIRMED")
-        self.assertEqual(code, D.OK)
-        self.assertEqual(self.question.remove_reaction.await_count, 2)  # tried both
-
     async def test_failing_to_add_reactions_still_waits_for_text(self):
         self.question.add_reaction.side_effect = [None, RuntimeError("rate limited")]
         task = await self.ask()
@@ -1120,7 +1093,6 @@ class ConfirmTest(unittest.IsolatedAsyncioTestCase):
         lines = out.splitlines()
         self.assertEqual(lines[:2], ["ANSWERED_IN_TEXT", "SENT"])
         self.assertTrue(lines[2].startswith("NOTE: couldn't put all of ✅/❌"))
-        self.question.remove_reaction.assert_awaited_once_with("✅", self.alt)  # only what was added
 
     async def test_refused_with_to_or_without_text(self):
         for kw in (dict(text="Posso?", to="friend"), dict(text="  ")):
@@ -1132,7 +1104,7 @@ class ConfirmTest(unittest.IsolatedAsyncioTestCase):
 
 class ChoicesTest(unittest.IsolatedAsyncioTestCase):
     """`ask --choices`: the options listed with 🇦 🇧 …, those reactions on the question, a click
-    answers with the option, and the alt's own letters come off afterwards."""
+    answers with the option, and the alt's own letters stay on."""
 
     make_daemon = DaemonTest.make_daemon
     add = DaemonTest.add
@@ -1156,9 +1128,7 @@ class ChoicesTest(unittest.IsolatedAsyncioTestCase):
         await self.answer(await self.ask(), self.click(self.A))
         self.d._send.assert_awaited_once_with("Qual?\n🇦 Opção um\n🇧 Opção dois\n🇨 Opção três", None, reply=None)
         self.assertEqual(self.question.add_reaction.await_args_list, [mock.call(e) for e in (self.A, self.B, self.C)])
-        self.assertEqual(
-            self.question.remove_reaction.await_args_list, [mock.call(e, self.alt) for e in (self.A, self.B, self.C)]
-        )
+        self.question.remove_reaction.assert_not_awaited()
 
     async def test_each_letter_maps_to_its_option(self):
         for emoji, expected in zip((self.A, self.B, self.C), ("CHOICE A: Opção um", "CHOICE B: Opção dois", "CHOICE C: Opção três")):
@@ -1172,7 +1142,7 @@ class ChoicesTest(unittest.IsolatedAsyncioTestCase):
         out, _, _ = await self.answer(await self.ask(options), self.click("\U0001F1F9\ufe0f"))  # 🇹 + VS16
         self.assertEqual(out.splitlines()[0], "CHOICE T: opção 20")
         self.assertEqual(self.question.add_reaction.await_count, 20)
-        self.assertEqual(self.question.remove_reaction.await_count, 20)
+        self.question.remove_reaction.assert_not_awaited()
 
     async def test_the_last_click_counts(self):
         out, _, _ = await self.answer(await self.ask(), self.click(self.A), self.click(self.B))
@@ -1199,7 +1169,7 @@ class ChoicesTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out, "SENT\nNO_REPLY (waited 1s)")
         self.assertEqual((code, commit), (D.SILENCE, None))
         self.assertEqual(len(self.d.inbox), 3)  # kept for inbox/events
-        self.assertEqual(self.question.remove_reaction.await_count, 3)
+        self.question.remove_reaction.assert_not_awaited()
 
     async def test_cleanup_after_a_failed_add_removes_only_what_was_added(self):
         self.question.add_reaction.side_effect = [None, None, RuntimeError("rate limited")]
@@ -1207,7 +1177,7 @@ class ChoicesTest(unittest.IsolatedAsyncioTestCase):
         await self.add(self.sent_id + 1000, "a primeira")
         out, _, _ = await asyncio.wait_for(task, 2)
         self.assertTrue(out.splitlines()[2].startswith("NOTE: couldn't put all of 🇦/🇧/🇨 on the question"))
-        self.assertEqual(self.question.remove_reaction.await_args_list, [mock.call(e, self.alt) for e in (self.A, self.B)])
+        self.question.remove_reaction.assert_not_awaited()
 
     async def test_argument_checks(self):
         cases = [

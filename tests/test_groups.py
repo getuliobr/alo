@@ -129,6 +129,21 @@ class GroupTest(T.DaemonTest):
         self.d.dm.send.assert_not_awaited()
         self.assertEqual((await self.d.cmd_send("x", group="500", to="zed"))[1], D.ERROR)
 
+    async def test_send_confirm_leaves_the_buttons_on(self):
+        sent = mock.Mock(add_reaction=mock.AsyncMock(), remove_reaction=mock.AsyncMock())
+        with mock.patch.object(self.d, "_find_group"), mock.patch.object(self.d, "_mention", return_value="x"), \
+                mock.patch.object(self.d, "_group_tag", return_value="g"), \
+                mock.patch.object(self.d, "_send", mock.AsyncMock(return_value=sent)):
+            self.assertEqual((await self.d.cmd_send("x", group="500"))[0], "SENT to group g")
+            sent.add_reaction.assert_not_awaited()
+            self.assertEqual((await self.d.cmd_send("x", group="500", confirm=True))[0], "SENT to group g")
+            self.assertEqual(sent.add_reaction.await_args_list, [mock.call("✅"), mock.call("❌")])
+            sent.remove_reaction.assert_not_awaited()
+            sent.add_reaction.side_effect = RuntimeError("rate limited")
+            out, code, _ = await self.d.cmd_send("x", group="500", confirm=True)
+            self.assertIn("NOTE: couldn't put all of", out)
+            self.assertEqual(code, D.OK)
+
     async def test_only_reactions_to_our_own_group_messages_arrive(self):
         ours, theirs = self.msg(2001, self.alt, "sobe?"), self.msg(2002, self.zed, "oi")
         self.d.client._connection._get_message = lambda mid: {2001: ours, 2002: theirs}.get(mid)

@@ -1415,25 +1415,38 @@ class Daemon:
 
     async def cmd_send(
         self, text: str, files: list[str] | None = None, to: str | None = None, reply: str | None = None, voice: bool = False,
-        group: str | None = None,
+        group: str | None = None, confirm: bool = False,
     ):
+        """`confirm` puts ✅ and ❌ on the message, for good: a click arrives later like any reaction."""
+        if confirm and voice:
+            return "ERROR: --confirm doesn't go with --voice", ERROR, None
         if group:
             if to or voice:
                 return "ERROR: --group doesn't go with --to or --voice", ERROR, None
             try:
                 channel = self._find_group(group)
-                await self._send(self._mention(text, channel), files, channel, reply)
+                sent = await self._send(self._mention(text, channel), files, channel, reply)
             except LookupError as e:
                 return f"ERROR: {e}", ERROR, None
-            return f"SENT to group {self._group_tag(channel)}", OK, None
+            return f"SENT to group {self._group_tag(channel)}" + (await self._put_answers(sent, CONFIRM_ANSWERS) if confirm else ""), OK, None
         if voice:
             return await self._send_voice(text, files, to, reply)
         try:
             user, dm = await self._target(to)
-            await self._send(text, files, dm, reply)
+            sent = await self._send(text, files, dm, reply)
         except LookupError as e:
             return f"ERROR: {e}", ERROR, None
-        return "SENT" + (f" to {user.name}" if to else ""), OK, None
+        return "SENT" + (f" to {user.name}" if to else "") + (await self._put_answers(sent, CONFIRM_ANSWERS) if confirm else ""), OK, None
+
+    async def _put_answers(self, sent, answers) -> str:
+        """Put the answer reactions on a message of ours. Returns "" or a NOTE line if some didn't go on."""
+        try:
+            for emoji in answers:
+                await sent.add_reaction(emoji)
+        except Exception as e:
+            log.warning("couldn't add the answer reactions", exc_info=True)
+            return f"\nNOTE: couldn't put all of {'/'.join(answers)} on the question ({e}); they can still answer in text"
+        return ""
 
     async def _send_voice(self, text: str, files: list[str] | None, to: str | None, reply: str | None):
         """`send --voice`: speak TEXT with the call voice (current language, `pronounce` applied) and
@@ -1826,10 +1839,10 @@ class Daemon:
     async def _ask_reactions(self, text: str, timeout: float, files: list[str] | None, reply: str | None, answers: dict[str, str]):
         """`ask --confirm` / `--choices`: a question with the answer reactions already on it (`answers`
         maps each emoji to the first output line). It ends when the user clicks one of them on this
-        message, or writes; their other reactions don't end it. Whatever happens, the alt's own
-        reactions come off at the end, so only the user's choice stays on the message."""
-        # Own the user's entries for the whole run, not just the wait: adding and removing the
-        # reactions are network awaits, and an open events stream must not take the answer meanwhile.
+        message, or writes; their other reactions don't end it. The alt's own reactions stay on, so
+        the user can still click after the wait is over: that click arrives like any reaction."""
+        # Own the user's entries for the whole run, not just the wait: adding the
+        # reactions is a network await, and an open events stream must not take the answer meanwhile.
         # Released with no await before the reply goes out, like _wait_msgs.
         self.msg_waiters += 1
         try:
@@ -1844,14 +1857,7 @@ class Daemon:
             sent = await self._send(text, files, reply=reply)
         except LookupError as e:
             return f"ERROR: {e}", ERROR, None
-        head, added = ["SENT"], []
-        try:
-            for emoji in answers:
-                await sent.add_reaction(emoji)
-                added.append(emoji)
-        except Exception as e:
-            log.warning("couldn't add the answer reactions", exc_info=True)
-            head.append(f"NOTE: couldn't put all of {'/'.join(answers)} on the question ({e}); the user can still answer in text")
+        head = ("SENT" + await self._put_answers(sent, answers)).split("\n")
         by_emoji = {self._bare_emoji(e): v for e, v in answers.items()}
 
         def answer(m: dict) -> str | None:
@@ -1862,14 +1868,7 @@ class Daemon:
                 return by_emoji.get(self._bare_emoji(r["emoji"])) if r["message_id"] == sent.id else None
             return "ANSWERED_IN_TEXT" if m["id"] > sent.id else None
 
-        try:
-            msgs = await self._wait_msgs(timeout, after_id=sent.id, ends=lambda m: answer(m) is not None)
-        finally:
-            for emoji in added:
-                try:
-                    await sent.remove_reaction(emoji, self.client.user)
-                except Exception:
-                    log.warning("couldn't take the alt's %s off the question", emoji, exc_info=True)
+        msgs = await self._wait_msgs(timeout, after_id=sent.id, ends=lambda m: answer(m) is not None)
         verdicts = [v for v in map(answer, msgs) if v]  # msgs are in id (time) order: the last answer counts
         if not verdicts:
             return "\n".join(head + [f"NO_REPLY (waited {timeout:.0f}s)"]), SILENCE, None
