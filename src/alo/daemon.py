@@ -579,7 +579,7 @@ class Daemon:
             return f"ERROR: {e}", ERROR, None
         lines = [
             f"{self._group_name(c)} [{c.id}] ({'followed' if str(c.id) in self._followed() else 'not followed'}): "
-            + ", ".join(u.name for u in self._people(c))
+            + ", ".join(self._shown(u) for u in self._people(c))
             for c in self._groups()
         ]
         for c in self._voice_channels():
@@ -1295,6 +1295,23 @@ class Daemon:
                     self.lang = lang
             call.changed.notify_all()
 
+    async def _drop_voice_clients(self) -> None:
+        """Disconnect whatever voice client is left over: with one registered, no call can start."""
+        for vc in list(self.client.voice_clients):
+            try:
+                await self._leave_voice(vc, getattr(self, "_voice_at", None))
+            except Exception:
+                log.exception("dropping a leftover voice client")
+
+    @staticmethod
+    async def _leave_voice(vc, channel) -> None:
+        """Disconnect `vc`, which joined `channel`. Moved to a channel the library doesn't know, it has
+        none left, and it needs one to leave the server's voice and to be forgotten; otherwise every
+        later call fails with "already connected"."""
+        if vc.channel is None:
+            vc.channel = channel
+        await vc.disconnect(force=True)
+
     async def _end_call(self, call: Call, reason: str):
         if call.ended:
             return
@@ -1315,11 +1332,7 @@ class Daemon:
         except Exception:
             pass
         try:
-            if call.vc.channel is None:
-                # Moved to a channel the library doesn't know. It needs one to leave the server's voice and
-                # to forget this client; otherwise every later call fails with "already connected".
-                call.vc.channel = call.dm
-            await call.vc.disconnect(force=True)
+            await self._leave_voice(call.vc, call.dm)
         except Exception:
             log.exception("disconnect")
         async with call.changed:
@@ -2296,13 +2309,10 @@ class Daemon:
         async with self.call_lock:
             if self._live_call():
                 return "ERROR: already in a call; use `alo say`", ERROR, None
-            for vc in list(self.client.voice_clients):
-                try:
-                    await vc.disconnect(force=True)
-                except Exception:
-                    pass
+            await self._drop_voice_clients()
             render = asyncio.create_task(self._prepare_opening(text, lang))
             vc = call = None
+            self._voice_at = dm
             try:
                 try:
                     # `ring` exists only for private calls; a voice channel never rings anyone.
@@ -2346,6 +2356,8 @@ class Daemon:
                             await vc.disconnect(force=True)
                         except Exception:
                             log.exception("disconnect")
+                    else:
+                        await self._drop_voice_clients()
                 if isinstance(e, JoinRefused):
                     return f"ERROR: can't join {name}: {e}", ERROR, None
                 raise
@@ -2408,7 +2420,7 @@ class Daemon:
                 return "\n".join(filter(None, [text_, f"HUNG_UP ({call.ended})"])), HUNG_UP, self._commit_heard(call, n)
             note = "INTERRUPTED (they talked over you, so the rest of your line wasn't played)" if call.interrupted else ""
             if why := self._silenced(call.dm):
-                note = f"NOT_HEARD ({why})"
+                note = "\n".join(filter(None, [note, f"WARNING: {why}"]))
             if not listen:
                 text_, n = self._format_heard(call, since)
                 return "\n".join(filter(None, [note, text_])) or "SAID", OK, self._commit_heard(call, n)

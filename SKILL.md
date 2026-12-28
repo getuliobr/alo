@@ -241,7 +241,7 @@ That person's speech and replies come back as `CALLEE <name>: …`, not `USER`. 
 - Anyone in the server may walk in and hear you, so say nothing private, even if only the user was there when you joined.
 - Bots don't count as people and aren't heard, so a music bot neither keeps you in the channel nor fills the transcript. One that Discord hasn't identified yet can still slip in as `(unknown …)`.
 - `ERROR: can't join …` says why: no permission to connect or speak, a full channel, or muted there by a moderator. Tell the user; don't keep trying. Stage channels are always refused. A refused join can take a minute to come back.
-- If `say` prints `NOT_HEARD (…)`, a moderator muted or deafened the alt during the call: your line went out to nobody, or you can't hear them. Tell the user in a DM.
+- If `say` prints `WARNING: …`, a moderator muted or deafened the alt during the call: your line went out to nobody, or you can't hear them. Tell the user in a DM.
 - If a moderator moves you to another channel, you leave: `HUNG_UP (moved to another channel)`, or `(dropped)`. Don't join again unless the user asks.
 
 ### Muting a friend

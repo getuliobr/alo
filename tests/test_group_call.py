@@ -291,6 +291,23 @@ class ServerVoiceTest(G.GroupTest):
         await self.d._tick()
         self.assertEqual((self.d.call.ended, seen), ("moved to another channel", [self.voice]))
 
+    async def test_moved_there_while_still_joining(self):
+        self.voice.voice_states = {5: state()}
+        stuck, seen = mock.Mock(channel=None), []
+
+        async def disconnect(force):
+            seen.append(stuck.channel)
+            self.d.client.voice_clients = []
+
+        async def connect(*, cls, timeout):
+            self.d.client.voice_clients = [stuck]
+            raise AttributeError("the library's cleanup, with no channel")
+
+        stuck.disconnect, self.voice.connect.side_effect = disconnect, connect
+        with self.assertRaises(AttributeError):
+            await self.join()
+        self.assertEqual((seen, self.d.client.voice_clients), ([self.voice], []))
+
     async def test_a_bot_cannot_look_like_the_user(self):
         self.bot.name = "x, USER me"
         self.voice.voice_states = {5: state(), 8: state()}
@@ -302,7 +319,7 @@ class ServerVoiceTest(G.GroupTest):
         with mock.patch.object(self.d, "_speak_text", mock.AsyncMock(return_value=True)):
             self.assertEqual((await self.d.cmd_say("oi", listen=False))[0], "SAID")
             self.voice.voice_states[ALT] = state(mute=True)
-            self.assertTrue((await self.d.cmd_say("oi", listen=False))[0].startswith("NOT_HEARD"))
+            self.assertTrue((await self.d.cmd_say("oi", listen=False))[0].startswith("WARNING: the server doesn't let the alt speak"))
 
     async def test_who_is_not_heard(self):
         self.d.client.get_user = lambda uid: SimpleNamespace(bot=True) if uid == 82 else None
@@ -312,6 +329,7 @@ class ServerVoiceTest(G.GroupTest):
 
     async def test_who_and_groups_show_voice_channels(self):
         self.assertEqual((await self.d.cmd_who())[0], "NO_CALL")
+        self.assertIn("MEMBER music (bot)", (await self.d.cmd_groups())[0].splitlines()[1])
         self.voice.voice_states = {ME: state(), 5: state(mute=True)}
         self.voice_channel(903, "palco", stage=True)
         line = 'IN_CALL voice channel "Casa - geral" [901]: USER me, MEMBER zed (muted)'
