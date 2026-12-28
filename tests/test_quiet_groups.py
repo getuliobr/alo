@@ -116,6 +116,8 @@ class QuietTest(G.GroupTest):
             dict(to=[self.ana], mention_everyone=True),
             dict(author=self.bot, mention_everyone=True),
             dict(reply=self.zed),  # to themselves
+            dict(author=self.bot, raw_mentions=[ALT]),  # a mention without a ping
+            dict(to=[self.ana], raw_mentions=[6, ALT]),
             dict(author=self.bot, type=discord.MessageType.call),
             dict(to=[self.ana], type=discord.MessageType.call),
             dict(to=[self.ana], raw_role_mentions=[42]),
@@ -208,15 +210,16 @@ class QuietTest(G.GroupTest):
         self.assertTrue(all(x.startswith(f"CONTEXT {LABEL}MEMBER x") for x in got[:3]), got)
         self.assertTrue(got[3].startswith(f"{LABEL}MEMBER x"))
 
-    async def test_an_image_already_deleted_is_not_offered(self):
-        with mock.patch.object(D, "IMAGE_DIR", self.tmp):
-            (self.tmp / "b.png").write_bytes(b"x")
-            w = await self.stream()
-            for i, name in enumerate(("a.png", "b.png")):
-                await self.say(1001 + i, to=[self.ana], text=f"[image saved to {self.tmp / name}]")
-            await self.say(1003)
-        self.assertTrue(self.lines(w)[0].endswith(": [image no longer kept]"))
-        self.assertTrue(self.lines(w)[1].endswith(f": [image saved to {self.tmp / 'b.png'}]"))
+    async def test_a_path_in_a_members_text_cannot_break_the_stream(self):
+        w = await self.stream()
+        text = f"[image saved to {D.IMAGE_DIR}/{'a' * 300}]"
+        await self.say(1001, to=[self.ana], text=text)
+        await self.add(1002, "dm")
+        await asyncio.sleep(0.01)
+        await self.say(1003)
+        self.assertEqual(len(self.lines(w)), 3)
+        self.assertTrue(self.lines(w)[1].endswith(text))
+        self.assertFalse(w.task.done())
 
     # -- limits ------------------------------------------------------------------------------------
 

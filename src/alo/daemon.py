@@ -467,7 +467,8 @@ class Daemon:
         """Whether a group message is clearly not for Claude: a member talking to someone else, or a
         known bot (`quiet_bots`). `orig` comes from `_original`. In doubt it's False."""
         me = self.client.user.id
-        mentioned = {u.id for u in getattr(msg, "mentions", None) or []}
+        # The ids in the text too: a mention sent without a ping may be missing from `mentions`.
+        mentioned = {u.id for u in getattr(msg, "mentions", None) or []} | set(getattr(msg, "raw_mentions", None) or [])
         if msg.author.id == self.uid or me in mentioned or getattr(msg, "mention_everyone", False) or orig is False:
             return False
         roles = set(getattr(msg, "raw_role_mentions", None) or [])
@@ -1398,15 +1399,8 @@ class Daemon:
                     f"`alo history --group {self._channel_of(m)}` shows the latest ones (-n {HISTORY_MAX} at most)"
                 )
             tag = " (sent before your message)" if before_id and m["id"] < before_id else ""
-            text = m["text"]
-            mark = ""
-            if quiet and m.get("for_other"):
-                mark = "CONTEXT "
-                text = re.sub(
-                    rf"saved to ({re.escape(str(IMAGE_DIR))}/[^\]]+)\]",
-                    lambda f: f[0] if Path(f[1]).exists() else "no longer kept]", text,
-                )
-            line = f"{mark}{m.get('who', 'USER')} ({m['at']}) #{str(m['id'])[-4:]}{tag}: {text}"
+            mark = "CONTEXT " if quiet and m.get("for_other") else ""
+            line = f"{mark}{m.get('who', 'USER')} ({m['at']}) #{str(m['id'])[-4:]}{tag}: {m['text']}"
             lines.append(" ⏎ ".join(line.splitlines()))
         return "\n".join(lines)
 
