@@ -118,6 +118,8 @@ class QuietTest(G.GroupTest):
             dict(reply=self.zed),  # to themselves
             dict(author=self.bot, raw_mentions=[ALT]),  # a mention without a ping
             dict(to=[self.ana], raw_mentions=[6, ALT]),
+            dict(raw_mentions=[6]),  # nobody was notified
+            dict(text="\ud800"),  # not valid text: must not stop the stream
             dict(author=self.bot, type=discord.MessageType.call),
             dict(to=[self.ana], type=discord.MessageType.call),
             dict(to=[self.ana], raw_role_mentions=[42]),

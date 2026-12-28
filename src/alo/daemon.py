@@ -467,9 +467,10 @@ class Daemon:
         """Whether a group message is clearly not for Claude: a member talking to someone else, or a
         known bot (`quiet_bots`). `orig` comes from `_original`. In doubt it's False."""
         me = self.client.user.id
-        # The ids in the text too: a mention sent without a ping may be missing from `mentions`.
-        mentioned = {u.id for u in getattr(msg, "mentions", None) or []} | set(getattr(msg, "raw_mentions", None) or [])
-        if msg.author.id == self.uid or me in mentioned or getattr(msg, "mention_everyone", False) or orig is False:
+        mentioned = {u.id for u in getattr(msg, "mentions", None) or []}
+        # A mention sent without a ping may be only in the text. That counts for the alt, not for others.
+        named = me in mentioned or me in (getattr(msg, "raw_mentions", None) or [])
+        if msg.author.id == self.uid or named or getattr(msg, "mention_everyone", False) or orig is False:
             return False
         roles = set(getattr(msg, "raw_role_mentions", None) or [])
         if roles:
@@ -1543,7 +1544,7 @@ class Daemon:
                     if not msgs:
                         continue
                     # One event per message: _format_msgs folds any newline inside a message onto one line.
-                    writer.write((self._format_msgs(shown, left_out=left_out, quiet=quiet) + "\n").encode())
+                    writer.write((self._format_msgs(shown, left_out=left_out, quiet=quiet) + "\n").encode(errors="replace"))
                     await writer.drain()
                 except BaseException:
                     for m in msgs:
