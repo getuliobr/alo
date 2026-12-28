@@ -153,7 +153,8 @@ def main(argv: list[str] | None = None) -> int:
     fe.add_argument("--out", required=True, help="folder to save into (made if missing)")
     rp = sub.add_parser("replies", help="a friend's messages sent after the alt's last message to them")
     rp.add_argument("--to", required=True, help="friend username, display name or id")
-    sub.add_parser("events", help="stream the user's DMs and incoming calls, one line each (for Claude Code's Monitor)")
+    ev = sub.add_parser("events", help="stream the user's DMs and incoming calls, one line each (for Claude Code's Monitor)")
+    ev.add_argument("--quiet-groups", action="store_true", help="hold group messages that are clearly for someone else; they come as CONTEXT lines before that channel's next event")
     sub.add_parser("status", help="daemon and call state")
     sub.add_parser("stop", help="stop the background daemon (hangs up any call)")
     sub.add_parser("daemon", help=argparse.SUPPRESS)
@@ -203,7 +204,7 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "groups":
         return client.request({"cmd": "groups", "follow": args.follow, "unfollow": args.unfollow}, 30)
     if cmd == "events":
-        return client.events()
+        return client.events(args.quiet_groups)
     if cmd == "send":
         req = {"cmd": "send", "text": _text(args.text), "files": _files(args.file)}
         if args.to:
