@@ -94,6 +94,8 @@ async def wait_encrypted(vc, timeout: float = 6.0) -> bool:
     while time.monotonic() - start < timeout:
         if getattr(vc._connection, "can_encrypt", False):
             return True
+        if getattr(vc._connection, "dave_protocol_version", None) == 0:
+            return True  # Discord set this call up without encryption: there's nothing to wait for
         await asyncio.sleep(0.1)
     return False
 
@@ -442,7 +444,7 @@ class GroupListener:
 
     def __init__(self, *, new_vad, ignore, end_silence: float = END_SILENCE):
         self._new_vad = new_vad
-        self._ignore = ignore  # () -> user ids never listened to (the alt itself, muted people)
+        self._ignore = ignore  # (user id) -> True for whoever is never listened to (the alt itself, muted people)
         self._end_silence = end_silence
         self._people: dict[int, Listener] = {}
         self.callback_errors = 0
@@ -464,7 +466,7 @@ class GroupListener:
 
     def _on_packet(self, packet) -> None:
         uid = packet.user_id or 0
-        if uid in self._ignore():
+        if self._ignore(uid):
             return
         one = self._people.get(uid)
         if one is None:

@@ -225,7 +225,7 @@ class GroupTest(T.DaemonTest):
     async def test_a_joined_server_works_like_a_group_and_others_stay_unread(self):
         guild = SimpleNamespace(id=9, name="Casa", members=[self.me, self.zed])
         chan = SimpleNamespace(id=900, name="3d", guild=guild, last_message_id=1000, send=mock.AsyncMock())
-        guild.text_channels = [chan]
+        guild.text_channels, guild.voice_channels, guild.stage_channels = [chan], [], []
         d, invite = self.d, SimpleNamespace(guild=guild)
         d.client.fetch_invite, d.client.accept_invite = mock.AsyncMock(return_value=invite), mock.AsyncMock()
         self.assertEqual((await d.cmd_join_server("abc", "Outra"))[1], D.ERROR)

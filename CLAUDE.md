@@ -37,6 +37,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 **Call audio pipeline:**
 1. `voice.py` handles ringing, playback (`StreamPCM`, `play_stream` with barge-in cut-off), and `Listener`. `Listener` decodes incoming Opus/DAVE packets and cuts them into utterances with Silero VAD (`turn.py`).
    In a group call, `GroupListener` keeps one `Listener` per Discord user, and `Heard.uid` says who spoke.
+   A joined server's voice channel is a group call too (`Call.group` set, `Call.dm` is the channel). It has no `.call`, `.recipients` or `connect(ring=…)`: read who is in it through `_in_voice`, which covers both kinds. `_find_call` resolves what `call`/`who --group` take; `_groups()` leaves voice channels out so they can't make a text channel's name ambiguous.
 2. The daemon's 100 ms `_tick` takes a `pause_snapshot()` at each short pause. `_check_turn` then:
    - starts speculative STT on it,
    - asks Smart Turn (`turn.py`) whether the speaker finished (`TURN_COMPLETE`, then a `TURN_MIN_SILENCE` wait),
