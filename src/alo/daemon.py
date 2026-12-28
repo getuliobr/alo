@@ -410,6 +410,18 @@ class Daemon:
             name = f"{guild.name[:20]} - {name}"
         return " ".join(re.sub(r"[^\w .,&+-]", " ", name).split())[:40] or str(channel.id)
 
+    def _shown(self, u) -> str:
+        """Someone's name in a list of who is in a call. Only the user is USER: a bot can be named
+        "USER x", so everyone else is marked, and the name is cut down to plain words."""
+        if u.id == self.client.user.id:
+            return "Claude (you)"
+        if u.id == self.uid:
+            return f"USER {u.name}"
+        if getattr(u, "unknown", False):
+            return f"MEMBER {u.name}"
+        name = " ".join(re.sub(r"[^\w .&+-]", " ", u.name).split())[:40] or str(u.id)
+        return f"MEMBER {name}" + (" (bot)" if getattr(u, "bot", False) else "")
+
     @classmethod
     def _group_tag(cls, channel) -> str:
         """The name to read and the id to use: names repeat and change, ids don't."""
@@ -464,7 +476,7 @@ class Daemon:
         channel = self.client.get_channel(channel.id) or channel
         # Not `channel.members`: that leaves out whoever Discord hasn't described yet.
         return [
-            (channel.guild.get_member(uid) or self.client.get_user(uid) or SimpleNamespace(id=uid, name=f"(unknown {uid})"), vs)
+            (channel.guild.get_member(uid) or self.client.get_user(uid) or SimpleNamespace(id=uid, name=f"(unknown {uid})", unknown=True), vs)
             for uid, vs in list(channel.voice_states.items())
         ]
 
@@ -477,7 +489,20 @@ class Daemon:
         if uid == self.client.user.id or uid in self._muted():
             return True
         guild = getattr(channel, "guild", None)
-        return guild is not None and getattr(guild.get_member(uid), "bot", False)  # a music bot plays all the time
+        if guild is None:
+            return False
+        return getattr(guild.get_member(uid) or self.client.get_user(uid), "bot", False)  # a music bot plays all the time
+
+    def _silenced(self, channel) -> str | None:
+        """Why the alt can't be heard, or can't hear, in a server's voice channel it is in."""
+        if getattr(channel, "guild", None) is None:
+            return None
+        mine = next((vs for u, vs in self._in_voice(channel) if u.id == self.client.user.id), None)
+        if mine is not None and (mine.mute or mine.suppress):
+            return "the server doesn't let the alt speak there (muted by a moderator, or no permission)"
+        if mine is not None and mine.deaf:
+            return "a moderator deafened the alt in that server, so it can't hear anyone"
+        return None
 
     def _cant_join(self, channel) -> str | None:
         """Why the alt can't use a server's voice channel, if that can be told before trying."""
@@ -559,7 +584,7 @@ class Daemon:
         ]
         for c in self._voice_channels():
             kind = "stage channel, can't be joined" if self._is_stage(c) else "voice channel"
-            lines.append(f"{self._group_name(c)} [{c.id}] ({kind}): in it now: " + (", ".join(u.name for u, _ in self._in_voice(c)) or "nobody"))
+            lines.append(f"{self._group_name(c)} [{c.id}] ({kind}): in it now: " + (", ".join(self._shown(u) for u, _ in self._in_voice(c)) or "nobody"))
         return "\n".join(lines) or "NO_GROUPS", OK, None
 
     async def cmd_servers(self, limit: int = 1000):
@@ -720,14 +745,13 @@ class Daemon:
                 continue
             names = []
             for u, vs in there:
-                name = "Claude (you)" if u.id == self.client.user.id else f"USER {u.name}" if u.id == self.uid else u.name
                 deaf = getattr(vs, "self_deaf", False) or getattr(vs, "deaf", False)  # by themselves, or by a moderator
                 notes = [n for on, n in (
                     (deaf, "deafened"),
                     (not deaf and (getattr(vs, "self_mute", False) or getattr(vs, "mute", False)), "muted"),
                     (getattr(vs, "self_stream", False), "sharing the screen"),
                 ) if on]
-                names.append(name + (f" ({', '.join(notes)})" if notes else ""))
+                names.append(self._shown(u) + (f" ({', '.join(notes)})" if notes else ""))
             in_server = getattr(c, "guild", None) is not None
             kind = "group" if not in_server else "stage channel" if self._is_stage(c) else "voice channel"
             where = f'{kind} {self._group_tag(c)}' if c is not self.dm else "the DM with the user"
@@ -1132,6 +1156,9 @@ class Daemon:
         call = self.call
         now = time.monotonic()
         if call is not None and call.ended is None:
+            if call.group and getattr(call.dm, "guild", None) is not None:
+                # A new gateway session replaces the channel and server objects; the old ones go stale.
+                call.dm = self.client.get_channel(call.dm.id) or call.dm
             call.listener.poll()
             if self.turn is not None:
                 snap = call.listener.pause_snapshot()
@@ -1171,7 +1198,12 @@ class Daemon:
         follows. The user only had it join this one, so it leaves instead."""
         if not call.group or getattr(call.dm, "guild", None) is None:
             return False
-        return call.vc.channel is None or call.vc.channel.id != call.dm.id
+        if call.vc.channel is None or call.vc.channel.id != call.dm.id:
+            return True
+        # After a new gateway session the voice client isn't told about moves, but the server's state is.
+        # No state at all isn't a move: that happens for a moment while reconnecting.
+        mine = getattr(getattr(call.dm.guild.me, "voice", None), "channel", None)
+        return mine is not None and mine.id != call.dm.id
 
     def _drain(self, call: Call) -> None:
         for utt in call.listener.drain():
@@ -1283,6 +1315,10 @@ class Daemon:
         except Exception:
             pass
         try:
+            if call.vc.channel is None:
+                # Moved to a channel the library doesn't know. It needs one to leave the server's voice and
+                # to forget this client; otherwise every later call fails with "already connected".
+                call.vc.channel = call.dm
             await call.vc.disconnect(force=True)
         except Exception:
             log.exception("disconnect")
@@ -2275,13 +2311,9 @@ class Daemon:
                     if not in_server:
                         raise
                     # Discord doesn't answer a join it refuses.
-                    raise JoinRefused("Discord didn't let the alt in within 30s (no permission, a full channel, or a connection problem)") from None
-                if in_server:
-                    mine = next((vs for u, vs in self._in_voice(dm) if u.id == self.client.user.id), None)
-                    if mine is not None and (mine.mute or mine.suppress):
-                        raise JoinRefused("the server doesn't let the alt speak there (muted by a moderator, or no permission)")
-                    if mine is not None and mine.deaf:
-                        raise JoinRefused("a moderator deafened the alt in that server, so it can't hear anyone")
+                    raise JoinRefused("Discord didn't let the alt in (no permission, a full channel, or a connection problem)") from None
+                if why := self._silenced(dm):
+                    raise JoinRefused(why)
                 result = RingResult("answered", False, 0) if group else await ring_and_wait(dm, user.id, ring)
                 if result.outcome != "answered":
                     await self._stop_ringing(dm)
@@ -2290,7 +2322,7 @@ class Daemon:
                     return f"{result.outcome.upper()} after {result.waited:.0f}s.{hint}", NO_ANSWER, None
 
                 if group:
-                    listener = GroupListener(new_vad=make_vad, ignore=lambda uid: self._unheard(dm, uid))
+                    listener = GroupListener(new_vad=make_vad, ignore=lambda uid: self._unheard(call.dm if call else dm, uid))
                 else:
                     listener = Listener(user.id, vad=make_vad(), end_silence=END_SILENCE)
                 listener.attach(vc)
@@ -2324,7 +2356,7 @@ class Daemon:
                 return f"HUNG_UP ({call.ended})", HUNG_UP, None
             out, code, commit = await self._collect_reply(call, since, wait)
             if group:
-                there = ", ".join(u.name for u, _ in self._in_voice(dm) if u.id != self.client.user.id)
+                there = ", ".join(self._shown(u) for u, _ in self._in_voice(dm) if u.id != self.client.user.id)
                 return f"JOINED {name} (in the call: {there})\n{out}", code, commit
             who = "" if user.id == self.uid else f" ({user.name})"
             return f"ANSWERED{who} after {result.waited:.0f}s\n{out}", code, commit
@@ -2375,6 +2407,8 @@ class Daemon:
                 text_, n = self._format_heard(call, since)
                 return "\n".join(filter(None, [text_, f"HUNG_UP ({call.ended})"])), HUNG_UP, self._commit_heard(call, n)
             note = "INTERRUPTED (they talked over you, so the rest of your line wasn't played)" if call.interrupted else ""
+            if why := self._silenced(call.dm):
+                note = f"NOT_HEARD ({why})"
             if not listen:
                 text_, n = self._format_heard(call, since)
                 return "\n".join(filter(None, [note, text_])) or "SAID", OK, self._commit_heard(call, n)

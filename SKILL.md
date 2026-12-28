@@ -50,7 +50,7 @@ The old `~/.config/call-me` and `~/.cache/call-me` folders still work: they're u
 | `alo events` | Streams each DM and incoming call as one line, until stopped. Run it under the Monitor tool. | `LISTENING…`, then `USER (HH:MM): …` per message |
 | `alo voice [NAME] [--lang pt] [--save]` | Lists the voices, or switches the one for a language from the next line on; `--save` keeps it. | `voices: …` / `VOICE pt = NAME` |
 | `alo avatar PATH` | Sets the alt's profile picture. Only when the user asks. | `AVATAR_SET` |
-| `alo who [--group ID]` | Who is in a voice call right now, in the followed groups, in the voice channels of joined servers and in the DM with the user, and who is muted, deafened or sharing the screen. Works without being in the call. | `IN_CALL group "<name>" [id]: USER <name>, <name> (muted), …`, `IN_CALL voice channel "Server - channel" [id]: …`, or `NO_CALL` |
+| `alo who [--group ID]` | Who is in a voice call right now, in the followed groups, in the voice channels of joined servers and in the DM with the user, and who is muted, deafened or sharing the screen. Works without being in the call. | `IN_CALL group "<name>" [id]: USER <name>, MEMBER <name> (muted), …`, `IN_CALL voice channel "Server - channel" [id]: …`, or `NO_CALL` |
 | `alo servers` | Read-only. The servers the alt is in, and how many of its own messages each channel holds; none of their text. | `<server> [id]: N message(s) of yours…` per server, or `NO_SERVERS` |
 | `alo erase-mine SERVER_ID --expect N` | **Permanent.** Slowly deletes the alt's own messages in one server, in the background, after saving a private copy of their text. Only when the user approved exactly that server and count in the terminal; a different count is refused. Run it again for progress or to resume; `--stop` stops it. | `ERASING …`, `DONE …`, or `STOPPED` |
 | `alo join-server INVITE --name ID\|"NAME"` | Joins one server. Its id (better: names repeat) or exact name must match. Only when the user asked for that server. Its text channels then work like group chats: `groups --follow`, `send --group "Server - channel"`. Its voice channels can be joined with `call --group ID`. If Discord asks for a CAPTCHA, the user accepts the invite by hand. | `JOINED <name> [id]` |
@@ -239,8 +239,9 @@ That person's speech and replies come back as `CALLEE <name>: …`, not `USER`. 
 - It doesn't need to be followed: following is for text. With nobody in it, you get `NO_CALL`.
 - Lines are labelled `GROUP "Server - channel" [id] USER|MEMBER <name> [lang]: …`. `MEMBER (unknown <id>)` is someone whose name Discord hasn't sent.
 - Anyone in the server may walk in and hear you, so say nothing private, even if only the user was there when you joined.
-- Bots don't count as people and aren't heard, so a music bot neither keeps you in the channel nor fills the transcript.
-- `ERROR: can't join …` says why: no permission to connect or speak, a full channel, or muted there by a moderator. Tell the user; don't keep trying. Stage channels are always refused.
+- Bots don't count as people and aren't heard, so a music bot neither keeps you in the channel nor fills the transcript. One that Discord hasn't identified yet can still slip in as `(unknown …)`.
+- `ERROR: can't join …` says why: no permission to connect or speak, a full channel, or muted there by a moderator. Tell the user; don't keep trying. Stage channels are always refused. A refused join can take a minute to come back.
+- If `say` prints `NOT_HEARD (…)`, a moderator muted or deafened the alt during the call: your line went out to nobody, or you can't hear them. Tell the user in a DM.
 - If a moderator moves you to another channel, you leave: `HUNG_UP (moved to another channel)`, or `(dropped)`. Don't join again unless the user asks.
 
 ### Muting a friend

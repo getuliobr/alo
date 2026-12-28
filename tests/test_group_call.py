@@ -110,7 +110,7 @@ class GroupCallTest(G.GroupTest):
                 mock.patch.object(self.d, "_prepare_opening", mock.AsyncMock(return_value=b"")), \
                 mock.patch.object(self.d, "_speak", mock.AsyncMock(return_value=True)):
             out, code, _ = await self.d.cmd_call("oi", wait=0, group="500")
-        self.assertTrue(out.startswith("JOINED ") and "in the call: me, zed)" in out, out)
+        self.assertTrue(out.startswith("JOINED ") and "in the call: USER me, MEMBER zed)" in out, out)
         self.assertIs(self.group.connect.await_args.kwargs["ring"], False)
         self.assertIsInstance(self.d.call.listener, V.GroupListener)
 
@@ -164,7 +164,7 @@ class ServerVoiceTest(G.GroupTest):
     async def test_joins_a_voice_channel_that_is_not_followed(self):
         self.voice.voice_states = {ME: state(), 5: state()}
         out, _ = await self.join()
-        self.assertTrue(out.startswith("JOINED Casa - geral (in the call: me, zed)"), out)
+        self.assertTrue(out.startswith("JOINED Casa - geral (in the call: USER me, MEMBER zed)"), out)
         c = self.d.call
         self.assertIsInstance(c.listener, V.GroupListener)
         c.heard = [D.Heard("oi", "pt", 1, 2, ME), D.Heard("eai", "pt", 2, 3, 5), D.Heard("x", None, 3, 4, 44), D.Heard("y", None, 4, 5, 0)]
@@ -186,7 +186,7 @@ class ServerVoiceTest(G.GroupTest):
 
     async def test_someone_discord_has_not_described_still_counts(self):
         self.voice.voice_states = {44: state()}
-        self.assertIn("in the call: (unknown 44))", (await self.join())[0])
+        self.assertIn("in the call: MEMBER (unknown 44))", (await self.join())[0])
         self.assertTrue(self.d._someone_there(self.d.call))
 
     async def test_names_repeat(self):
@@ -267,7 +267,46 @@ class ServerVoiceTest(G.GroupTest):
         self.d.client.get_channel = lambda cid: fresh  # after a new gateway session
         self.assertFalse(self.d._someone_there(self.d.call))
 
+    async def test_a_new_gateway_session(self):
+        self.voice.voice_states = {5: state()}
+        await self.join()
+        c, late = self.d.call, SimpleNamespace(id=81, name="late", bot=True)
+        guild = self.server(9, "Casa", [SimpleNamespace(id=ALT, name="alt", voice=SimpleNamespace(channel=None)), late])
+        fresh = SimpleNamespace(id=901, guild=guild, voice_states={5: state(), 81: state()})
+        self.d.client.get_channel = lambda cid: fresh
+        await self.d._tick()
+        self.assertIsNone(c.ended)  # no voice state yet isn't a move
+        self.assertIn("MEMBER late", c.label(81))
+        self.assertTrue(c.listener._ignore(81))
+        guild.me.voice.channel = SimpleNamespace(id=902)
+        await self.d._tick()
+        self.assertEqual(c.ended, "moved to another channel")
+
+    async def test_moved_to_a_channel_the_library_does_not_know(self):
+        self.voice.voice_states = {5: state()}
+        await self.join()
+        vc, seen = self.voice.vc, []
+        vc.disconnect.side_effect = lambda force: seen.append(vc.channel)  # the library needs one to leave
+        vc.channel = None
+        await self.d._tick()
+        self.assertEqual((self.d.call.ended, seen), ("moved to another channel", [self.voice]))
+
+    async def test_a_bot_cannot_look_like_the_user(self):
+        self.bot.name = "x, USER me"
+        self.voice.voice_states = {5: state(), 8: state()}
+        self.assertTrue((await self.d.cmd_who())[0].endswith(": MEMBER zed, MEMBER x USER me (bot)"))
+
+    async def test_say_tells_when_a_moderator_muted_the_alt(self):
+        self.voice.voice_states = {5: state()}
+        await self.join()
+        with mock.patch.object(self.d, "_speak_text", mock.AsyncMock(return_value=True)):
+            self.assertEqual((await self.d.cmd_say("oi", listen=False))[0], "SAID")
+            self.voice.voice_states[ALT] = state(mute=True)
+            self.assertTrue((await self.d.cmd_say("oi", listen=False))[0].startswith("NOT_HEARD"))
+
     async def test_who_is_not_heard(self):
+        self.d.client.get_user = lambda uid: SimpleNamespace(bot=True) if uid == 82 else None
+        self.assertTrue(self.d._unheard(self.voice, 82))  # known, but not yet as a member
         self.d._state["muted"] = [5]
         self.assertEqual([self.d._unheard(self.voice, uid) for uid in (ALT, 5, 8, ME, 44, 0)], [True, True, True, False, False, False])
 
@@ -275,13 +314,13 @@ class ServerVoiceTest(G.GroupTest):
         self.assertEqual((await self.d.cmd_who())[0], "NO_CALL")
         self.voice.voice_states = {ME: state(), 5: state(mute=True)}
         self.voice_channel(903, "palco", stage=True)
-        line = 'IN_CALL voice channel "Casa - geral" [901]: USER me, zed (muted)'
+        line = 'IN_CALL voice channel "Casa - geral" [901]: USER me, MEMBER zed (muted)'
         self.assertEqual((await self.d.cmd_who())[0], line)
         self.assertEqual((await self.d.cmd_who("901"))[0], line)
         await self.d.cmd_groups(follow="900")  # a followed text channel has no call to show
         self.assertEqual((await self.d.cmd_who())[:2], (line, D.OK))
         out = (await self.d.cmd_groups())[0].splitlines()
-        self.assertIn("Casa - geral [901] (voice channel): in it now: me, zed", out)
+        self.assertIn("Casa - geral [901] (voice channel): in it now: USER me, MEMBER zed", out)
         self.assertIn("Casa - palco [903] (stage channel, can't be joined): in it now: nobody", out)
 
     async def test_leaving_the_server_ends_the_call(self):

@@ -59,7 +59,7 @@ class GroupTest(T.DaemonTest):
         out, code, _ = await self.d.cmd_who()
         self.assertEqual(code, D.OK)
         self.assertEqual(len(out.splitlines()), 1)
-        self.assertIn(f"USER {self.me.name}, zed (muted, sharing the screen), Claude (you); still ringing: ana", out)
+        self.assertIn(f"USER {self.me.name}, MEMBER zed (muted, sharing the screen), Claude (you); still ringing: ana", out)
         call.members = []
         self.assertEqual((await self.d.cmd_who())[0], "NO_CALL")
         self.d.dm.call = SimpleNamespace(members=[self.me], ringing=[], voice_state_for=lambda u: None)
